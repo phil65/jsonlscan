@@ -4,10 +4,10 @@
 //! The algorithm and its final rounding follow CPython's `math.fsum`.
 
 /// Inputs at least this large are summed scaled down by [`SCALE`], so no intermediate sum of
-/// either part can overflow (with fewer than 2^23 such inputs).
-const HUGE: f64 = 1.071_508_607_186_267_3e301; // 2^1000
-/// 2^-100: exact for every input at least [`HUGE`].
-const SCALE: f64 = 7.888_609_052_210_118e-31;
+/// either part can overflow (it would take 2^511 inputs).
+const HUGE: f64 = 1.340_780_792_994_259_7e154; // 2^512
+/// 2^-512: exact for every input at least [`HUGE`] (the result stays at least 1).
+const SCALE: f64 = 7.458_340_731_200_207e-155;
 
 /// An exact sum as non-overlapping partials, smallest first.
 #[derive(Debug, Clone, Default)]
@@ -106,18 +106,23 @@ impl ExactSum {
         self.has_special |= other.has_special;
     }
 
-    /// The sum, rounded once (or twice when inputs from 2^1000 up are involved, both exact
-    /// parts rounded before they are combined: still independent of order).
+    /// The sum, rounded once.
     pub(crate) fn value(&self) -> f64 {
         if self.has_special {
             return self.special;
         }
-        let small = self.small.value();
-        if self.huge.0.is_empty() {
-            return small;
+        if self.huge.0.iter().all(|p| *p == 0.0) {
+            return self.small.value();
         }
-        // Overflows to infinity when the true sum is out of range.
-        self.huge.value() / SCALE + small
+        // Both parts in the scaled domain, rounded once. A non-zero huge part is at least
+        // 2^460 (multiples of its inputs' ulp), so small values that underflow when scaled
+        // (below 2^-510) are far below its rounding. Unscaling by a power of two is exact, or
+        // overflows to infinity when the true sum is out of range.
+        let mut total = self.huge.clone();
+        for p in &self.small.0 {
+            total.add(p * SCALE);
+        }
+        total.value() / SCALE
     }
 }
 
@@ -196,8 +201,19 @@ mod tests {
     }
 
     #[test]
+    fn huge_and_small_parts_cancel_before_rounding() {
+        let p999 = 2.0_f64.powi(999);
+        assert_eq!(
+            fsum(&[f64::MAX, 2.0_f64.powi(1000), -p999, -p999]),
+            f64::MAX
+        );
+        assert_eq!(fsum(&[1e300, -1e300, 1e-300]), 1e-300);
+        assert_eq!(fsum(&[1e200, 3.0, -1e200]), 3.0);
+    }
+
+    #[test]
     fn scale_constants_are_powers_of_two() {
-        assert_eq!(HUGE, 2.0_f64.powi(1000));
-        assert_eq!(SCALE, 2.0_f64.powi(-100));
+        assert_eq!(HUGE, 2.0_f64.powi(512));
+        assert_eq!(SCALE, 2.0_f64.powi(-512));
     }
 }

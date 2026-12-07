@@ -3,13 +3,15 @@
 //! A serde `DeserializeSeed` walks the line along the query's paths (a tree): wanted values
 //! are taken as sonic-rs `LazyValue`s (borrowed raw slices), everything else goes through
 //! `IgnoredAny`, which the parser still validates. A path that runs into another type (a key
-//! looked up in a string or array, an index in an object) leaves its value missing.
+//! looked up in a string or array, an index in an object) leaves its value missing. Of
+//! duplicate keys in an object, the last counts (as in Python's `json`).
 
 use std::borrow::Cow;
 use std::fmt;
 
+use serde::Deserialize as _;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use sonic_rs::{LazyValue, PointerNode};
+use sonic_rs::LazyValue;
 
 use crate::path::{FieldPath, Segment};
 
@@ -20,9 +22,11 @@ struct Node {
     slots: Vec<usize>,
     keys: Vec<(String, Node)>,
     indices: Vec<(usize, Node)>,
-    /// For a node with slots: the slots of the paths that go deeper, with the rest of their
-    /// path (looked up in the value taken here).
-    nested: Vec<(usize, Vec<PointerNode>)>,
+    /// For a node with slots: the paths that go deeper, as a tree of their own (run on the
+    /// value taken here), with the slot of each of its paths.
+    nested: Option<(Box<PathTree>, Vec<usize>)>,
+    /// Every slot at or below this node (cleared when its key repeats in an object).
+    all_slots: Vec<usize>,
 }
 
 impl Node {
@@ -64,7 +68,7 @@ impl Node {
     }
 }
 
-/// A wanted node takes its value whole: the paths below it become lookups in that value.
+/// A wanted node takes its value whole: the paths below it run on that value.
 fn collapse(node: &mut Node) {
     if node.slots.is_empty() {
         for (_, child) in &mut node.keys {
@@ -77,10 +81,15 @@ fn collapse(node: &mut Node) {
     }
     let mut below = Vec::new();
     descendants(node, &mut Vec::new(), &mut below);
-    node.nested = below
-        .into_iter()
-        .map(|(slot, path)| (slot, pointer(&path)))
-        .collect();
+    if !below.is_empty() {
+        let mut slots = Vec::with_capacity(below.len());
+        let mut paths = Vec::with_capacity(below.len());
+        for (slot, segments) in below {
+            slots.push(slot);
+            paths.push(FieldPath::new(segments).expect("a descendant's path has segments"));
+        }
+        node.nested = Some((Box::new(PathTree::new(&paths)), slots));
+    }
     node.keys.clear();
     node.indices.clear();
 }
@@ -100,14 +109,20 @@ fn descendants(node: &Node, prefix: &mut Vec<Segment>, out: &mut Vec<(usize, Vec
     }
 }
 
-fn pointer(segments: &[Segment]) -> Vec<PointerNode> {
-    segments
-        .iter()
-        .map(|s| match s {
-            Segment::Key(k) => PointerNode::Key(k.clone().into()),
-            Segment::Index(i) => PointerNode::Index(*i),
-        })
-        .collect()
+/// Fill in `all_slots` of `node` and every node below it.
+fn index_slots(node: &mut Node) -> Vec<usize> {
+    let mut all = node.slots.clone();
+    if let Some((_, slots)) = &node.nested {
+        all.extend(slots);
+    }
+    for (_, child) in &mut node.keys {
+        all.extend(index_slots(child));
+    }
+    for (_, child) in &mut node.indices {
+        all.extend(index_slots(child));
+    }
+    node.all_slots.clone_from(&all);
+    all
 }
 
 /// The paths of a query, as a tree.
@@ -129,6 +144,7 @@ impl PathTree {
             node.slots.push(slot);
         }
         collapse(&mut root);
+        index_slots(&mut root);
         Self {
             root,
             len: paths.len(),
@@ -139,15 +155,23 @@ impl PathTree {
     pub(crate) fn extract<'a>(&self, line: &'a [u8]) -> Option<Vec<Option<LazyValue<'a>>>> {
         let mut out: Vec<Option<LazyValue<'a>>> = (0..self.len).map(|_| None).collect();
         let mut de = sonic_rs::Deserializer::from_slice(line);
-        NodeSeed {
+        let seed = NodeSeed {
             node: &self.root,
             out: &mut out,
             line,
-        }
-        .deserialize(&mut de)
-        .ok()?;
+        };
+        seed.deserialize(&mut de).ok()?;
         de.end().ok()?;
         Some(out)
+    }
+
+    /// The values of the paths in `text`, into `out` at `slots` (missing when `text` isn't
+    /// valid JSON, which can't happen for a value of a valid line).
+    fn extract_into<'a>(&self, text: &'a [u8], slots: &[usize], out: &mut [Option<LazyValue<'a>>]) {
+        let values = self.extract(text);
+        for (i, slot) in slots.iter().enumerate() {
+            out[*slot] = values.as_ref().and_then(|v| v[i].clone());
+        }
     }
 }
 
@@ -162,21 +186,23 @@ impl<'de: 'a, 'a> DeserializeSeed<'de> for NodeSeed<'_, '_, 'a> {
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         if self.node.slots.is_empty() {
-            return deserializer.deserialize_any(NodeVisitor {
+            let visitor = NodeVisitor {
                 node: self.node,
                 out: self.out,
                 line: self.line,
-            });
+            };
+            return deserializer.deserialize_any(visitor);
         }
         let value = LazyValue::deserialize(deserializer)?;
-        if !self.node.nested.is_empty() {
-            // Deeper paths: look them up in the value's text, which is part of the line.
+        if let Some((tree, slots)) = &self.node.nested {
+            // Deeper paths: the same extraction on the value's text, a part of the line.
             let raw = value.as_raw_str().as_bytes();
-            let start = (raw.as_ptr() as usize).wrapping_sub(self.line.as_ptr() as usize);
-            if let Some(text) = self.line.get(start..start + raw.len()) {
-                for (slot, path) in &self.node.nested {
-                    self.out[*slot] = sonic_rs::get(text, path.iter()).ok();
-                }
+            let text = (raw.as_ptr() as usize)
+                .checked_sub(self.line.as_ptr() as usize)
+                .and_then(|start| self.line.get(start..start.checked_add(raw.len())?));
+            match text {
+                Some(text) => tree.extract_into(text, slots, self.out),
+                None => slots.iter().for_each(|slot| self.out[*slot] = None),
             }
         }
         for slot in &self.node.slots {
@@ -185,8 +211,6 @@ impl<'de: 'a, 'a> DeserializeSeed<'de> for NodeSeed<'_, '_, 'a> {
         Ok(())
     }
 }
-
-use serde::Deserialize as _;
 
 /// An object key, borrowed when it has no escapes.
 struct Key<'de>(Cow<'de, str>);
@@ -229,15 +253,18 @@ impl<'de: 'a, 'a> Visitor<'de> for NodeVisitor<'_, '_, 'a> {
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
         while let Some(Key(key)) = map.next_key::<Key<'de>>()? {
-            match self.node.key(&key) {
-                Some(child) => map.next_value_seed(NodeSeed {
+            if let Some(child) = self.node.key(&key) {
+                // A repeated key: the last one counts, without leftovers of the earlier.
+                for slot in &child.all_slots {
+                    self.out[*slot] = None;
+                }
+                map.next_value_seed(NodeSeed {
                     node: child,
                     out: &mut *self.out,
                     line: self.line,
-                })?,
-                None => {
-                    map.next_value::<IgnoredAny>()?;
-                }
+                })?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
             }
         }
         Ok(())
@@ -376,12 +403,23 @@ mod tests {
             run(&["m", "m.u.in"], line),
             some(&[Some(r#"{"u":{"in":3,"out":4}}"#), Some("3")])
         );
+        assert_eq!(
+            run(&["m", "m.u.in"], r#"{"m":"text"}"#),
+            some(&[Some(r#""text""#), None])
+        );
     }
 
     #[test]
-    fn escaped_keys_and_duplicate_keys() {
+    fn escaped_and_duplicate_keys() {
         assert_eq!(run(&["ty"], r#"{"ty":1}"#), some(&[Some("1")]));
-        // The last of duplicate keys wins (as in Python's json).
+        // The last of duplicate keys wins, without leftovers, also inside a value taken whole.
         assert_eq!(run(&["a"], r#"{"a":1,"a":2}"#), some(&[Some("2")]));
+        assert_eq!(run(&["a.b"], r#"{"a":{"b":1},"a":null}"#), some(&[None]));
+        assert_eq!(run(&["a.b"], r#"{"a":{"b":1},"a":{"c":2}}"#), some(&[None]));
+        assert_eq!(run(&["a.b"], r#"{"a":{"b":1,"b":2}}"#), some(&[Some("2")]));
+        assert_eq!(
+            run(&["a", "a.b"], r#"{"a":{"b":1,"b":2}}"#),
+            some(&[Some(r#"{"b":1,"b":2}"#), Some("2")])
+        );
     }
 }

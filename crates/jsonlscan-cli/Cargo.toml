@@ -1,0 +1,25 @@
+[package]
+name = "jsonlscan-cli"
+description = "Command line for jsonlscan: filter, select and aggregate over JSON Lines files in parallel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["jsonl", "ndjson", "json", "cli", "query"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "jsonlscan"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+jsonlscan = { version = "0.1.0", path = "../jsonlscan" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,234 @@
+import json
+import math
+import sys
+import sysconfig
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import jsonlscan as js
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+import pytest
+
+LINES_A = [
+    {"type": "summary", "summary": "Fix the parser"},
+    {
+        "type": "user",
+        "timestamp": "2026-12-01T10:00:00Z",
+        "cwd": "/work",
+        "message": {"content": "hello\nthere"},
+    },
+    {
+        "type": "assistant",
+        "timestamp": "2026-12-01T10:00:05Z",
+        "message": {"model": "opus", "usage": {"input_tokens": 10, "output_tokens": 3}},
+    },
+    "not json at all",
+    {
+        "type": "assistant",
+        "timestamp": "2026-12-01T10:01:00Z",
+        "message": {"model": "sonnet", "usage": {"input_tokens": 7, "output_tokens": 1.5}},
+    },
+]
+LINES_B = [
+    {
+        "type": "user",
+        "timestamp": "2026-12-02T08:00:00Z",
+        "message": {"content": [{"type": "text", "text": "hi"}]},
+    },
+    {"type": "progress", "data": {"type": "user"}},
+    {
+        "type": "assistant",
+        "timestamp": "2026-12-02T08:00:09Z",
+        "message": {"model": "opus", "usage": {"input_tokens": 1, "output_tokens": 2}},
+    },
+]
+
+
+def write(path: Path, lines: Sequence[object]) -> Path:
+    text = "\n".join(line if isinstance(line, str) else json.dumps(line) for line in lines)
+    path.write_text(text + "\n", encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def sessions(tmp_path: Path) -> Path:
+    write(tmp_path / "a.jsonl", LINES_A)
+    write(tmp_path / "b.jsonl", LINES_B)
+    (tmp_path / "notes.txt").write_text("{}\n")
+    return tmp_path
+
+
+CHAT = js.field("type").is_in(["user", "assistant"])
+
+
+def test_scan_selects_values(sessions: Path) -> None:
+    table = js.scan(
+        sessions,
+        {
+            "type": "type",
+            "tokens": js.field("message.usage.input_tokens"),
+            "content": "message.content",
+        },
+        where=CHAT,
+    )
+    assert table.columns == ("type", "tokens", "content")
+    assert table.column("type") == ["user", "assistant", "assistant", "user", "assistant"]
+    assert table.rows[0] == ("user", None, "hello\nthere")
+    # Arrays and objects come back as Python lists and dicts.
+    assert table.rows[3][2] == [{"type": "text", "text": "hi"}]
+    assert table.dicts()[1] == {"type": "assistant", "tokens": 10, "content": None}
+    assert len(table) == 5
+    assert table.stats.files == 2  # notes.txt isn't a .jsonl file
+    assert table.stats.matched == 5
+
+
+def test_aggregate_per_file(sessions: Path) -> None:
+    user = js.field("type").eq("user")
+    table = js.aggregate(
+        sessions,
+        {
+            "messages": js.count(where=CHAT),
+            "first": js.min("timestamp"),
+            "last": js.max("timestamp"),
+            "cwd": js.first("cwd"),
+            "title": js.first("summary"),
+            "prompt": js.first(
+                "message.content", where=user & js.field("message.content").is_type("string")
+            ),
+            "models": js.distinct("message.model"),
+            "input": js.sum("message.usage.input_tokens"),
+            "output": js.sum("message.usage.output_tokens"),
+        },
+        group_by={"file": js.file()},
+        where=CHAT | js.field("type").eq("summary"),
+    )
+    a, b = table.dicts()
+    assert a["file"].endswith("a.jsonl")
+    assert a["messages"] == 3
+    assert (a["first"], a["last"]) == ("2026-12-01T10:00:00Z", "2026-12-01T10:01:00Z")
+    assert a["cwd"] == "/work"
+    assert a["title"] == "Fix the parser"
+    assert a["prompt"] == "hello\nthere"
+    assert a["models"] == ["opus", "sonnet"]
+    assert a["input"] == 17
+    assert isinstance(a["input"], int)
+    assert a["output"] == 4.5
+    assert b["messages"] == 2
+    assert b["prompt"] is None
+
+
+def test_group_by_day_and_model(sessions: Path) -> None:
+    table = js.aggregate(
+        sessions,
+        {"n": js.count()},
+        group_by={"day": js.field("timestamp").slice(0, 10), "model": "message.model"},
+        where=js.field("type").eq("assistant"),
+    )
+    assert table.rows == [
+        ("2026-12-01", "opus", 1),
+        ("2026-12-01", "sonnet", 1),
+        ("2026-12-02", "opus", 1),
+    ]
+
+
+def test_line_numbers_offsets_and_raw(tmp_path: Path) -> None:
+    path = tmp_path / "r.jsonl"
+    path.write_bytes(b'{"a":1}\r\n\n{"a":2}\n')
+    table = js.scan(
+        path, {"line": js.line(), "at": js.offset(), "raw": js.raw()}, where=js.field("a").gt(1)
+    )
+    assert table.rows == [(3, 10, '{"a":2}')]
+
+
+def test_search(sessions: Path) -> None:
+    found = js.search(sessions, "sonnet")
+    assert [Path(f).name for f in found.files] == ["a.jsonl"]
+    assert len(js.search(sessions, b"opus", chunk_size=5).files) == 2
+    with pytest.raises(ValueError, match="non-empty"):
+        js.search(sessions, "")
+
+
+def test_extensions_and_single_files(sessions: Path) -> None:
+    every = js.aggregate(sessions, {"n": js.count()}, extensions=None)
+    assert every.stats.files == 3
+    single = js.aggregate(sessions / "notes.txt", {"n": js.count()})
+    assert single.rows == [(1,)]
+
+
+def test_raw_spec_dicts_work_too(sessions: Path) -> None:
+    table = js.query(
+        sessions,
+        {
+            "where": {"op": "eq", "expr": "type", "value": "assistant"},
+            "aggregate": {"tokens": {"op": "sum", "expr": ["message", "usage", "input_tokens"]}},
+        },
+    )
+    assert table.rows == [(18,)]
+    rows = js.query(
+        sessions,
+        {"select": {"t": "type"}, "where": {"op": "eq", "expr": "type", "value": "summary"}},
+    )
+    assert rows.rows == [("summary",)]
+
+
+def test_invalid_queries_raise(sessions: Path) -> None:
+    with pytest.raises(ValueError, match="needs an expr"):
+        js.aggregate(sessions, {"s": {"op": "sum"}})
+    with pytest.raises(ValueError, match="invalid query"):
+        js.scan(sessions, {"a": "a"}, where={"op": "like", "expr": "a", "value": 1})
+    with pytest.raises(ValueError, match="invalid field path"):
+        js.scan(sessions, {"a": "a..b"})
+    with pytest.raises(ValueError, match="threads"):
+        js.scan(sessions, {"a": "a"}, threads=0)
+    with pytest.raises(ValueError, match="JSON"):
+        js.scan(sessions, {"a": "a"}, where=js.field("a").eq(math.nan))
+    with pytest.raises(TypeError, match="can't use"):
+        js.scan(sessions, {"a": "a"}, where=js.field("a").eq(object()))  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="unknown JSON type"):
+        js.field("a").is_type("text")  # ty: ignore[invalid-argument-type]
+
+
+def test_missing_paths_are_reported(sessions: Path) -> None:
+    table = js.scan([sessions, sessions / "gone.jsonl"], {"t": "type"}, where=CHAT)
+    assert len(table) == 5
+    assert [Path(e.path).name for e in table.stats.errors] == ["gone.jsonl"]
+
+
+def test_mmap_and_chunking_agree(sessions: Path) -> None:
+    spec = {"t": "type", "line": js.line(), "file": js.file()}
+    expected = js.scan(sessions, spec, where=CHAT, threads=1).rows
+    for chunk_size in (1, 7, 64):
+        for mmap in (False, True):
+            assert (
+                js.scan(
+                    sessions, spec, where=CHAT, chunk_size=chunk_size, mmap=mmap, threads=3
+                ).rows
+                == expected
+            )
+
+
+def test_large_integers_round_trip(tmp_path: Path) -> None:
+    path = write(tmp_path / "n.jsonl", [{"n": 2**63 + 5}, {"n": -(2**62)}])
+    assert js.scan(path, {"n": "n"}).column("n") == [2**63 + 5, -(2**62)]
+    assert js.aggregate(path, {"s": js.sum("n")}).rows == [(2**63 + 5 - 2**62,)]
+
+
+def test_concurrent_queries_from_threads(sessions: Path) -> None:
+    def run(_: int) -> list[tuple[object, ...]]:
+        return js.aggregate(sessions, {"n": js.count()}, group_by={"t": "type"}).rows
+
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(run, range(32)))
+    assert all(r == results[0] for r in results)
+
+
+@pytest.mark.skipif(
+    not sysconfig.get_config_var("Py_GIL_DISABLED"), reason="not a free-threaded build"
+)
+def test_free_threaded_build_keeps_the_gil_off() -> None:
+    # Importing a module that needs the GIL would have turned it back on.
+    assert js.__version__
+    assert not sys._is_gil_enabled()

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["maturin>=1.16,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "jsonlscan"
+description = "Parallel filter, projection and aggregation over JSON Lines files (Rust), without turning every line into a dict"
+readme = "../../README.md"
+license = "MIT"
+requires-python = ">=3.14"
+dynamic = ["version"]
+keywords = ["jsonl", "ndjson", "json", "scan", "parallel", "rust"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Free Threading :: 3 - Stable",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/phil65/jsonlscan"
+Repository = "https://github.com/phil65/jsonlscan"
+
+[dependency-groups]
+dev = ["orjson>=3.10", "pytest>=9.0"]
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+python-source = "python"
+module-name = "jsonlscan._jsonlscan"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

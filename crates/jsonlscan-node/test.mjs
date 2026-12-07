@@ -1,0 +1,86 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { aggregate, aggregateSync, scan, scanSync, search, searchSync } from "./index.js";
+
+function sessions() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jsonlscan-"));
+  const a = [
+    { type: "summary", summary: "Fix the parser" },
+    { type: "user", timestamp: "2026-12-01T10:00:00Z", message: { content: "hello" } },
+    { type: "assistant", timestamp: "2026-12-01T10:00:05Z", message: { model: "opus", usage: { output_tokens: 3 } } },
+  ];
+  const b = [
+    { type: "user", timestamp: "2026-12-02T08:00:00Z", message: { content: [{ type: "text", text: "hi" }] } },
+    { type: "assistant", timestamp: "2026-12-02T08:00:09Z", message: { model: "sonnet", usage: { output_tokens: 2 } } },
+  ];
+  fs.writeFileSync(path.join(dir, "a.jsonl"), a.map((l) => JSON.stringify(l)).join("\n") + "\nnot json\n");
+  fs.writeFileSync(path.join(dir, "b.jsonl"), b.map((l) => JSON.stringify(l)).join("\n"));
+  return dir;
+}
+
+const chat = { op: "in", expr: "type", values: ["user", "assistant"] };
+
+test("scan returns rows in file order", async () => {
+  const dir = sessions();
+  const table = await scan([dir], { where: chat, select: { type: "type", content: "message.content" } });
+  assert.deepEqual(table.columns, ["type", "content"]);
+  assert.deepEqual(table.rows, [
+    ["user", "hello"],
+    ["assistant", null],
+    ["user", [{ type: "text", text: "hi" }]],
+    ["assistant", null],
+  ]);
+  assert.equal(table.stats.files, 2);
+  assert.equal(table.stats.matched, 4);
+  assert.deepEqual(scanSync([dir], { where: chat, select: { type: "type", content: "message.content" } }).rows, table.rows);
+});
+
+test("aggregate groups per file", async () => {
+  const dir = sessions();
+  const spec = {
+    where: chat,
+    group_by: { file: { kind: "file" } },
+    aggregate: {
+      n: { op: "count" },
+      last: { op: "max", expr: "timestamp" },
+      out: { op: "sum", expr: "message.usage.output_tokens" },
+      models: { op: "distinct", expr: "message.model" },
+    },
+  };
+  const table = await aggregate([dir], spec, { threads: 2, chunkSize: 16 });
+  assert.deepEqual(table.columns, ["file", "n", "last", "out", "models"]);
+  assert.deepEqual(
+    table.rows.map((r) => [path.basename(r[0]), ...r.slice(1)]),
+    [
+      ["a.jsonl", 2, "2026-12-01T10:00:05Z", 3, ["opus"]],
+      ["b.jsonl", 2, "2026-12-02T08:00:09Z", 2, ["sonnet"]],
+    ],
+  );
+  assert.deepEqual(aggregateSync([dir], spec, { mmap: true }).rows, table.rows);
+});
+
+test("search lists files containing a text", async () => {
+  const dir = sessions();
+  const found = await search([dir], "sonnet");
+  assert.deepEqual(found.files.map((f) => path.basename(f)), ["b.jsonl"]);
+  assert.equal(searchSync([dir], "summary").files.length, 1);
+});
+
+test("invalid queries reject", async () => {
+  const dir = sessions();
+  await assert.rejects(aggregate([dir], { aggregate: { s: { op: "sum" } } }), /needs an expr/);
+  await assert.rejects(scan([dir], { select: { a: "a" }, where: { op: "like" } }), /invalid query/);
+  assert.throws(() => scanSync([dir], { select: { a: "a..b" } }), /invalid field path/);
+  await assert.rejects(search([dir], ""), /non-empty/);
+});
+
+test("missing files are reported, not thrown", async () => {
+  const dir = sessions();
+  const table = await scan([dir, path.join(dir, "gone.jsonl")], { select: { t: "type" }, where: chat });
+  assert.equal(table.rows.length, 4);
+  assert.equal(table.stats.errors.length, 1);
+  assert.match(table.stats.errors[0].path, /gone\.jsonl$/);
+});

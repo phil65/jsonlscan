@@ -1,0 +1,182 @@
+name: Release npm package
+
+# Builds prebuilt N-API binaries for `@phil65/jsonlscan` (crates/jsonlscan-node) across Linux,
+# macOS, and Windows, tests native targets under Node.js 24, and publishes platform + root
+# packages to npm on a GitHub release using OIDC Trusted Publishing (or `NPM_TOKEN` if set,
+# which is handy for the initial v0.1.0 publish of all 6 scoped packages).
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PACKAGE_DIR: crates/jsonlscan-node
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            test: true
+            upload_js: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            test: true
+            upload_js: false
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            test: false
+            upload_js: false
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            test: true
+            upload_js: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            test: true
+            upload_js: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: napi-${{ matrix.target }}
+
+      - name: Install JS devDependencies
+        working-directory: ${{ env.PACKAGE_DIR }}
+        run: npm ci
+
+      - name: Build native addon
+        working-directory: ${{ env.PACKAGE_DIR }}
+        run: npx napi build --platform --release --target ${{ matrix.target }}
+
+      - name: Test native addon
+        if: matrix.test
+        working-directory: ${{ env.PACKAGE_DIR }}
+        run: node --test test.mjs
+
+      - name: Upload native addon
+        uses: actions/upload-artifact@v7
+        with:
+          name: bindings-${{ matrix.target }}
+          path: ${{ env.PACKAGE_DIR }}/*.node
+
+      - name: Upload generated JS & TypeScript declarations
+        if: matrix.upload_js
+        uses: actions/upload-artifact@v7
+        with:
+          name: js-bindings
+          path: |
+            ${{ env.PACKAGE_DIR }}/index.js
+            ${{ env.PACKAGE_DIR }}/index.d.ts
+
+  publish:
+    name: Prepare & publish to npm
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm OIDC Trusted Publishing + provenance
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bindings-*
+          path: ${{ env.PACKAGE_DIR }}/artifacts
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: js-bindings
+          path: ${{ env.PACKAGE_DIR }}
+
+      - name: Assemble npm platform packages
+        working-directory: ${{ env.PACKAGE_DIR }}
+        run: |
+          cp ../../README.md README.md
+          npm ci
+          npx napi create-npm-dirs
+          npx napi artifacts --output-dir artifacts --npm-dir npm
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const root = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const opt = {};
+            for (const entry of fs.readdirSync("npm").sort()) {
+              const dir = path.join("npm", entry);
+              const p = path.join(dir, "package.json");
+              if (!fs.existsSync(p)) continue;
+              const sub = JSON.parse(fs.readFileSync(p, "utf8"));
+              const addon = path.join(dir, sub.main);
+              if (!fs.existsSync(addon)) {
+                throw new Error(`Missing native addon ${addon}`);
+              }
+              opt[sub.name] = sub.version;
+            }
+            for (const required of ["index.js", "index.d.ts", "README.md"]) {
+              if (!fs.existsSync(required)) {
+                throw new Error(`Missing root package file ${required}`);
+              }
+            }
+            root.optionalDependencies = opt;
+            fs.writeFileSync("package.json", JSON.stringify(root, null, 2) + "\n");
+            console.log("optionalDependencies:", opt);
+          '
+          npm pack --dry-run
+
+      - name: Publish to npm
+        if: github.event_name == 'release'
+        working-directory: ${{ env.PACKAGE_DIR }}
+        env:
+          NPM_TOKEN_INPUT: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "${NPM_TOKEN_INPUT}" ]; then
+            echo "Using NPM_TOKEN secret for npm publish"
+            echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN_INPUT}" > ~/.npmrc
+          else
+            echo "Using npm OIDC Trusted Publishing"
+          fi
+
+          publish_if_missing() {
+            local dir="$1"
+            local extra_args="${2:-}"
+            local pkg ver
+            pkg=$(node -p 'require(require("path").resolve(process.argv[1])).name' "${dir}/package.json")
+            ver=$(node -p 'require(require("path").resolve(process.argv[1])).version' "${dir}/package.json")
+            if npm view "${pkg}@${ver}" version >/dev/null 2>&1; then
+              echo "${pkg}@${ver} already published on npm; skipping"
+              return 0
+            fi
+            echo "Publishing ${pkg}@${ver}..."
+            (cd "${dir}" && npm publish --provenance --access public ${extra_args})
+          }
+
+          for dir in npm/*; do
+            if [ -f "${dir}/package.json" ]; then
+              publish_if_missing "${dir}"
+            fi
+          done
+          publish_if_missing "." "--ignore-scripts"

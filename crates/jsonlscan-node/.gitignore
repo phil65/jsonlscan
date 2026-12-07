@@ -1,0 +1,7 @@
+node_modules/
+index.js
+index.d.ts
+*.node
+npm/
+artifacts/
+README.md

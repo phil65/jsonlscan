@@ -1,0 +1,51 @@
+{
+  "name": "@phil65/jsonlscan",
+  "version": "0.1.0",
+  "description": "Parallel filter, projection and aggregation over JSON Lines files (Rust) for Node.js & Bun",
+  "license": "MIT",
+  "author": "Philipp Temminghoff",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/phil65/jsonlscan.git",
+    "directory": "crates/jsonlscan-node"
+  },
+  "keywords": [
+    "jsonl",
+    "ndjson",
+    "json",
+    "scan",
+    "parallel",
+    "napi-rs"
+  ],
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">= 20"
+  },
+  "napi": {
+    "binaryName": "jsonlscan",
+    "targets": [
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-apple-darwin",
+      "aarch64-apple-darwin",
+      "x86_64-pc-windows-msvc"
+    ],
+    "dtsHeaderFile": "spec.d.ts"
+  },
+  "scripts": {
+    "build": "napi build --platform --release",
+    "build:debug": "napi build --platform"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.0.0"
+  }
+}

@@ -23,8 +23,9 @@ pub struct ScanOptions {
     pub extensions: Option<Vec<String>>,
     /// Search subdirectories (default true).
     pub recursive: Option<bool>,
-    /// Map files instead of reading them: faster, but only for files nobody truncates while
-    /// they are scanned (a mapped read past a file's new end kills the process).
+    /// Map files instead of reading them: faster, but only for files nobody truncates or
+    /// rewrites while they are scanned (appending is fine); a mapped read past a file's new
+    /// end kills the process.
     pub mmap: Option<bool>,
 }
 
@@ -118,7 +119,12 @@ fn options(options: Option<ScanOptions>) -> Options {
         prefilter: o.prefilter.unwrap_or(defaults.prefilter),
         extensions,
         recursive: o.recursive.unwrap_or(defaults.recursive),
-        mmap: o.mmap.unwrap_or(defaults.mmap),
+        // SAFETY: `mmap: true` is the caller's opt-in; `ScanOptions::mmap` states the contract.
+        mmap: if o.mmap.unwrap_or(false) {
+            unsafe { jsonlscan::Mmap::on() }
+        } else {
+            defaults.mmap
+        },
     }
 }
 

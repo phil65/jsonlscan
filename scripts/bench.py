@@ -3,7 +3,7 @@
 The query: per file, the number of user and assistant entries, the first and last timestamp
 and four token sums. Both sides must give the same result; the script stops if they don't.
 
-    cd crates/jsonlscan-py && uv run --with orjson python ../../scripts/bench.py ~/.claude/projects
+    cd crates/jsonlscan-py && uv run --group bench python ../../scripts/bench.py ~/.claude/projects
 """
 
 import argparse

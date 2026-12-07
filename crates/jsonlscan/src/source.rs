@@ -24,11 +24,35 @@ pub struct Options {
     pub extensions: Vec<String>,
     /// Whether directories are searched recursively.
     pub recursive: bool,
-    /// Map files into memory instead of reading them: no copy out of the page cache, faster
-    /// when many threads read cached files. Only for files nobody truncates while they are
-    /// scanned (appending is fine): reading a mapped page past a file's new end kills the
-    /// process (SIGBUS).
-    pub mmap: bool,
+    /// Map files instead of reading them (only `unsafe` code can turn it on).
+    pub mmap: Mmap,
+}
+
+/// Whether files are mapped into memory instead of read: no copy out of the page cache,
+/// faster when many threads read cached files. Off by default; [`Mmap::on`] is `unsafe`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mmap(bool);
+
+impl Mmap {
+    /// Read files (the default).
+    pub const OFF: Self = Self(false);
+
+    /// Map files.
+    ///
+    /// # Safety
+    /// While a scan runs, no process may truncate the files or change bytes already in them
+    /// (appending is fine). Reading a mapped page past a file's new end kills the process
+    /// (SIGBUS), and bytes changing under a mapping break Rust's aliasing rules.
+    #[must_use]
+    pub const unsafe fn on() -> Self {
+        Self(true)
+    }
+
+    /// Whether files are mapped.
+    #[must_use]
+    pub const fn is_on(self) -> bool {
+        self.0
+    }
 }
 
 impl Options {
@@ -36,7 +60,7 @@ impl Options {
     #[must_use]
     pub fn effective_chunk_size(&self) -> usize {
         self.chunk_size
-            .unwrap_or(if self.mmap {
+            .unwrap_or(if self.mmap.is_on() {
                 8 * 1024 * 1024
             } else {
                 256 * 1024
@@ -53,7 +77,7 @@ impl Default for Options {
             prefilter: true,
             extensions: vec!["jsonl".to_owned()],
             recursive: true,
-            mmap: false,
+            mmap: Mmap::OFF,
         }
     }
 }
@@ -80,7 +104,15 @@ impl Sources {
         for input in inputs {
             match std::fs::metadata(input) {
                 Ok(meta) if meta.is_dir() => sources.walk(input, options, &mut seen),
-                Ok(meta) => sources.add(input.clone(), meta.len(), &mut seen),
+                Ok(meta) if meta.is_file() => sources.add(input.clone(), meta.len(), &mut seen),
+                // A pipe or device has no size to split into chunks.
+                Ok(_) => sources.error(
+                    input,
+                    &io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "not a regular file (pipes and devices can't be read in chunks)",
+                    ),
+                ),
                 Err(e) => sources.error(input, &e),
             }
         }
@@ -166,7 +198,7 @@ pub(crate) struct ChunkTask {
 enum Bytes {
     /// Read into memory.
     Read(Vec<u8>),
-    /// Mapped from the file ([`Options::mmap`]).
+    /// Mapped from the file ([`Mmap::on`]).
     Mapped(memmap2::Mmap),
 }
 
@@ -181,12 +213,37 @@ pub(crate) struct ChunkData {
     base: u64,
 }
 
-const EXTEND_STEP: usize = 64 * 1024;
+/// The first read past a chunk, to finish its last line (doubling while the line goes on):
+/// a typical line ends within it, and copying more is waste.
+const EXTEND_STEP: usize = 8 * 1024;
+
+/// A mapping covers the chunk plus this much, for its last line; a longer last line is mapped
+/// again up to the end of the file.
+const MAP_MARGIN: u64 = 1024 * 1024;
 
 fn read_full(file: &mut File, buf: &mut Vec<u8>, want: usize) -> io::Result<usize> {
     let before = buf.len();
     file.by_ref().take(want as u64).read_to_end(buf)?;
     Ok(buf.len() - before)
+}
+
+fn too_large() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::OutOfMemory,
+        "a line doesn't fit in the address space",
+    )
+}
+
+/// Where the first line owned by a chunk starts in `buf`, which begins one byte before the
+/// chunk when `lead` is 1. `None` when the previous chunk's last line runs through the whole
+/// owned range `..owned_end`.
+fn first_line_start(buf: &[u8], lead: usize, owned_end: usize) -> Option<usize> {
+    if lead == 0 || buf[0] == b'\n' {
+        return Some(lead);
+    }
+    let pos = memchr::memchr(b'\n', &buf[lead..owned_end])?;
+    let start = lead + pos + 1;
+    (start < owned_end).then_some(start)
 }
 
 /// Read the lines `task` owns. `None` when no line starts in it.
@@ -202,7 +259,7 @@ pub(crate) fn read_chunk(
     // One byte before the chunk tells whether a line starts at its first byte.
     let from = task.start.saturating_sub(1);
     file.seek(SeekFrom::Start(from))?;
-    let span = usize::try_from(task.end - from).expect("chunk fits in memory");
+    let span = usize::try_from(task.end - from).map_err(|_| too_large())?;
     let mut buf = Vec::with_capacity(span + EXTEND_STEP);
     let got = read_full(&mut file, &mut buf, span)?;
     let lead = usize::from(task.start > 0);
@@ -210,17 +267,48 @@ pub(crate) fn read_chunk(
         // Empty, or the file shrank below the chunk.
         return Ok(None);
     }
+    // Before reading on: a chunk inside one long line owns nothing.
+    let Some(first_line) = first_line_start(&buf, lead, got) else {
+        return Ok(None);
+    };
     // Finish the last owned line, which may run past the chunk.
     if got == span && buf.last() != Some(&b'\n') {
+        let mut step = EXTEND_STEP;
         loop {
             let at = buf.len();
-            let n = read_full(&mut file, &mut buf, EXTEND_STEP)?;
+            let n = read_full(&mut file, &mut buf, step)?;
             if n == 0 || memchr::memchr(b'\n', &buf[at..]).is_some() {
                 break;
             }
+            step = step.saturating_mul(2);
         }
     }
-    Ok(ChunkData::new(Bytes::Read(buf), lead, got, from))
+    Ok(Some(ChunkData {
+        bytes: Bytes::Read(buf),
+        first_line,
+        owned_end: got,
+        base: from,
+    }))
+}
+
+/// Map `from..to` of `file`.
+fn map_range(file: &File, from: u64, to: u64) -> io::Result<memmap2::Mmap> {
+    let len = usize::try_from(to - from).map_err(|_| too_large())?;
+    // SAFETY: the caller opted in with `Mmap::on`, whose contract is that nobody
+    // truncates or rewrites the file while it is scanned. Bytes appended after `to` aren't
+    // mapped.
+    let map = unsafe {
+        memmap2::MmapOptions::new()
+            .offset(from)
+            .len(len)
+            .map(file)?
+    };
+    #[cfg(unix)]
+    {
+        // A hint only: reading ahead helps a front-to-back scan.
+        let _ = map.advise(memmap2::Advice::Sequential);
+    }
+    Ok(map)
 }
 
 fn map_chunk(path: &Path, task: ChunkTask) -> io::Result<Option<ChunkData>> {
@@ -231,51 +319,31 @@ fn map_chunk(path: &Path, task: ChunkTask) -> io::Result<Option<ChunkData>> {
     if from >= size {
         return Ok(None);
     }
-    let len = usize::try_from(size - from).expect("file fits in the address space");
-    // SAFETY: the map is only read. If another process truncates the file while it is
-    // mapped, reading past the new end faults (SIGBUS); `Options::mmap` documents this and is
-    // off by default.
-    let map = unsafe {
-        memmap2::MmapOptions::new()
-            .offset(from)
-            .len(len)
-            .map(&file)?
-    };
-    #[cfg(unix)]
-    {
-        // A hint only: reading ahead helps a front-to-back scan.
-        let _ = map.advise(memmap2::Advice::Sequential);
-    }
+    let mut to = size.min(task.end.saturating_add(MAP_MARGIN));
+    let mut map = map_range(&file, from, to)?;
     let lead = usize::from(task.start > 0);
-    let owned = usize::try_from(task.end - from)
-        .expect("chunk fits in memory")
-        .min(len);
-    if owned <= lead {
+    let owned_end = usize::try_from(task.end.min(size) - from).map_err(|_| too_large())?;
+    if owned_end <= lead {
         return Ok(None);
     }
-    Ok(ChunkData::new(Bytes::Mapped(map), lead, owned, from))
+    let Some(first_line) = first_line_start(&map, lead, owned_end) else {
+        return Ok(None);
+    };
+    // The last owned line must end inside the mapping (or at the end of the file).
+    let tail = (owned_end - 1).max(first_line);
+    if to < size && memchr::memchr(b'\n', &map[tail..]).is_none() {
+        to = size;
+        map = map_range(&file, from, to)?;
+    }
+    Ok(Some(ChunkData {
+        bytes: Bytes::Mapped(map),
+        first_line,
+        owned_end,
+        base: from,
+    }))
 }
 
 impl ChunkData {
-    /// A chunk whose bytes start one byte before the task when `lead` is 1, with `owned_end`
-    /// bytes of the task's range (plus `lead`) available.
-    fn new(bytes: Bytes, lead: usize, owned_end: usize, base: u64) -> Option<Self> {
-        let mut chunk = Self {
-            bytes,
-            first_line: lead,
-            owned_end,
-            base,
-        };
-        if lead == 1 && chunk.buf()[0] != b'\n' {
-            // The previous chunk's last line runs into this one: skip to the next line.
-            match memchr::memchr(b'\n', &chunk.buf()[lead..]) {
-                Some(pos) if lead + pos + 1 < owned_end => chunk.first_line = lead + pos + 1,
-                _ => return None,
-            }
-        }
-        Some(chunk)
-    }
-
     fn buf(&self) -> &[u8] {
         match &self.bytes {
             Bytes::Read(buf) => buf,
@@ -302,13 +370,22 @@ impl ChunkData {
         })
     }
 
-    /// The bytes of the owned lines (for searching without splitting lines).
-    pub(crate) fn owned_bytes(&self) -> &[u8] {
-        // The last owned line ends at the first line break at or after `owned_end - 1`.
+    /// Where the last owned line ends in `buf` (at its line break, or the end of the data).
+    fn owned_lines_end(&self) -> usize {
         let buf = self.buf();
-        let tail = self.owned_end.saturating_sub(1).max(self.first_line);
-        let end = memchr::memchr(b'\n', &buf[tail..]).map_or(buf.len(), |i| tail + i);
-        &buf[self.first_line..end]
+        let tail = (self.owned_end - 1).max(self.first_line);
+        memchr::memchr(b'\n', &buf[tail..]).map_or(buf.len(), |i| tail + i)
+    }
+
+    /// The bytes of the owned lines, without the last line break (for searching).
+    pub(crate) fn owned_bytes(&self) -> &[u8] {
+        &self.buf()[self.first_line..self.owned_lines_end()]
+    }
+
+    /// How many bytes of the file the owned lines take, line breaks included.
+    pub(crate) fn owned_len(&self) -> u64 {
+        let end = self.owned_lines_end();
+        (end - self.first_line + usize::from(end < self.buf().len())) as u64
     }
 }
 
@@ -318,9 +395,9 @@ pub(crate) fn count_line_starts(path: &Path, task: ChunkTask) -> io::Result<u64>
     let mut file = File::open(path)?;
     let from = task.start.saturating_sub(1);
     file.seek(SeekFrom::Start(from))?;
-    let mut buf = Vec::new();
     // Bytes from..end-1: a break at p makes p+1 a line start, which must be < end.
-    let want = usize::try_from(task.end - 1 - from).expect("chunk fits in memory");
+    let want = usize::try_from(task.end - 1 - from).map_err(|_| too_large())?;
+    let mut buf = Vec::with_capacity(want);
     read_full(&mut file, &mut buf, want)?;
     let breaks = memchr::memchr_iter(b'\n', &buf).count() as u64;
     Ok(breaks + u64::from(task.start == 0))

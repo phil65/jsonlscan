@@ -103,13 +103,13 @@ impl LinePlan {
     fn run_chunk(
         &self,
         chunk: &ChunkData,
-        file: u32,
+        file: &str,
         first_line_no: u64,
         stats: &mut Stats,
         mut on_match: impl FnMut(&LineCtx<'_>),
     ) {
+        stats.bytes += chunk.owned_len();
         for (line_no, (offset, mut line)) in (first_line_no + 1..).zip(chunk.lines()) {
-            stats.bytes += line.len() as u64 + 1;
             if offset == 0 {
                 line = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line);
             }
@@ -223,7 +223,7 @@ pub fn scan(paths: &[PathBuf], query: &SelectQuery, options: &Options) -> Result
     let mut compiler = Compiler::new();
     let (filter, prefilter) = compile_filter(&mut compiler, query.filter.as_ref(), options);
     let columns: Vec<CExpr> = query.select.values().map(|e| compiler.expr(e)).collect();
-    let (fields, uses_line) = compiler.finish()?;
+    let (fields, uses_line) = compiler.finish();
     let plan = LinePlan {
         fields,
         filter,
@@ -239,17 +239,25 @@ pub fn scan(paths: &[PathBuf], query: &SelectQuery, options: &Options) -> Result
             .map(|(task, before)| {
                 let mut stats = Stats::default();
                 let mut rows = Vec::new();
-                match read_chunk(&sources.paths[task.file as usize], *task, options.mmap) {
-                    Ok(Some(chunk)) => {
-                        plan.run_chunk(&chunk, task.file, *before, &mut stats, |ctx| {
+                match read_chunk(
+                    &sources.paths[task.file as usize],
+                    *task,
+                    options.mmap.is_on(),
+                ) {
+                    Ok(Some(chunk)) => plan.run_chunk(
+                        &chunk,
+                        &sources.names[task.file as usize],
+                        *before,
+                        &mut stats,
+                        |ctx| {
                             rows.push(
                                 columns
                                     .iter()
                                     .map(|c| c.eval(ctx).map_or(Val::Null, |v| v.to_owned()))
                                     .collect(),
                             );
-                        })
-                    }
+                        },
+                    ),
                     Ok(None) => {}
                     Err(e) => stats.errors.push(file_error(&sources, task.file, &e)),
                 }
@@ -270,11 +278,7 @@ pub fn scan(paths: &[PathBuf], query: &SelectQuery, options: &Options) -> Result
     stats.finish(sources.names.len(), sources.errors);
     let rows = rows
         .into_iter()
-        .map(|row: Vec<Val>| {
-            row.into_iter()
-                .map(|v| v.into_value(&sources.names))
-                .collect()
-        })
+        .map(|row: Vec<Val>| row.into_iter().map(Val::into_value).collect())
         .collect();
     Ok(Table {
         columns: query.select.keys().cloned().collect(),
@@ -336,7 +340,7 @@ pub fn aggregate(
             filter: a.filter.as_ref().map(|f| compiler.pred(f)),
         })
         .collect();
-    let (fields, uses_line) = compiler.finish()?;
+    let (fields, uses_line) = compiler.finish();
     let plan = LinePlan {
         fields,
         filter,
@@ -350,34 +354,50 @@ pub fn aggregate(
         let (tasks, count_errors) = plan_chunks(&sources, options, plan.uses_line);
         let (groups, mut stats) = tasks
             .par_iter()
-            .map(|(task, before)| {
-                let mut stats = Stats::default();
-                let mut groups = Groups::new();
-                // Without group keys there is one group, even with no lines.
-                match read_chunk(&sources.paths[task.file as usize], *task, options.mmap) {
-                    Ok(Some(chunk)) => {
-                        plan.run_chunk(&chunk, task.file, *before, &mut stats, |ctx| {
-                            let key_values: Vec<Option<ValRef<'_>>> =
-                                keys.iter().map(|k| k.eval(ctx)).collect();
-                            let lookup = GroupKeyRef(&key_values);
-                            let states = match groups.get_index_of(&lookup) {
-                                Some(i) => &mut groups[i],
-                                None => groups.entry(lookup.to_owned()).or_insert_with(new_states),
-                            };
-                            for (state, agg) in states.iter_mut().zip(&aggs) {
-                                if agg.filter.as_ref().is_some_and(|f| !f.eval(ctx)) {
-                                    continue;
-                                }
-                                let value = agg.expr.as_ref().and_then(|e| e.eval(ctx));
-                                state.update(value, agg.expr.is_none());
-                            }
-                        });
+            // One group map per run of chunks a thread takes (not per chunk): `fold` goes
+            // through each run in order.
+            .fold(
+                || (Groups::new(), Stats::default()),
+                |(mut groups, mut stats), (task, before)| {
+                    match read_chunk(
+                        &sources.paths[task.file as usize],
+                        *task,
+                        options.mmap.is_on(),
+                    ) {
+                        Ok(Some(chunk)) => {
+                            plan.run_chunk(
+                                &chunk,
+                                &sources.names[task.file as usize],
+                                *before,
+                                &mut stats,
+                                |ctx| {
+                                    let key_values: Vec<Option<ValRef<'_>>> =
+                                        keys.iter().map(|k| k.eval(ctx)).collect();
+                                    let lookup = GroupKeyRef(&key_values);
+                                    let states = match groups.get_index_of(&lookup) {
+                                        Some(i) => &mut groups[i],
+                                        None => groups
+                                            .entry(lookup.to_owned())
+                                            .or_insert_with(new_states),
+                                    };
+                                    for (state, agg) in states.iter_mut().zip(&aggs) {
+                                        if agg.filter.as_ref().is_some_and(|f| !f.eval(ctx)) {
+                                            continue;
+                                        }
+                                        let value = agg.expr.as_ref().and_then(|e| e.eval(ctx));
+                                        state.update(value, agg.expr.is_none());
+                                    }
+                                },
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(e) => stats.errors.push(file_error(&sources, task.file, &e)),
                     }
-                    Ok(None) => {}
-                    Err(e) => stats.errors.push(file_error(&sources, task.file, &e)),
-                }
-                (groups, stats)
-            })
+                    (groups, stats)
+                },
+            )
+            // rayon's `reduce` combines adjacent results left to right (it needs `op` to be
+            // associative, not commutative): groups keep the order of their first line.
             .reduce(|| (Groups::new(), Stats::default()), merge_groups);
         stats.errors.splice(0..0, count_errors);
         (groups, stats)
@@ -394,8 +414,8 @@ pub fn aggregate(
             key.0
                 .into_vec()
                 .into_iter()
-                .map(|v| v.into_value(&sources.names))
-                .chain(states.into_iter().map(|s| s.finish(&sources.names)))
+                .map(Val::into_value)
+                .chain(states.into_iter().map(AggState::finish))
                 .collect()
         })
         .collect();
@@ -412,13 +432,17 @@ pub fn aggregate(
     })
 }
 
-/// The files containing `needle` (bytes, no parsing), in listing order.
+/// The files with a line containing `needle` (bytes, no parsing), in listing order.
 ///
 /// # Errors
-/// When `needle` is empty or the thread pool can't start.
+/// When `needle` is empty or contains a line break, or the thread pool can't start.
 pub fn search(paths: &[PathBuf], needle: &[u8], options: &Options) -> Result<Matches, Error> {
     if needle.is_empty() {
         return Err(SpecError::new("search needs a non-empty needle").into());
+    }
+    // Lines are searched one by one (a chunk holds whole lines, not their breaks).
+    if needle.contains(&b'\n') {
+        return Err(SpecError::new("a search needle can't contain a line break").into());
     }
     let finder = Finder::new(needle);
     let sources = Sources::expand(paths, options);
@@ -437,11 +461,14 @@ pub fn search(paths: &[PathBuf], needle: &[u8], options: &Options) -> Result<Mat
                 if found[task.file as usize].load(Ordering::Relaxed) {
                     return stats;
                 }
-                match read_chunk(&sources.paths[task.file as usize], *task, options.mmap) {
+                match read_chunk(
+                    &sources.paths[task.file as usize],
+                    *task,
+                    options.mmap.is_on(),
+                ) {
                     Ok(Some(chunk)) => {
-                        let bytes = chunk.owned_bytes();
-                        stats.bytes += bytes.len() as u64;
-                        if finder.find(bytes).is_some() {
+                        stats.bytes += chunk.owned_len();
+                        if finder.find(chunk.owned_bytes()).is_some() {
                             found[task.file as usize].store(true, Ordering::Relaxed);
                         }
                     }

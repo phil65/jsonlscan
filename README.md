@@ -11,8 +11,9 @@ document:
 1. **Prefilter.** A line that can't match is skipped without parsing. `type == "user"` means
    the line must contain the bytes `"user"` and `"type"`, and a SIMD substring search
    (`memchr`) finds that out much faster than a parser could.
-2. **Partial parsing.** The remaining lines are parsed only as far as the query's fields
-   (`sonic-rs` `get_many`, one pass per line, the rest of the line validated and skipped).
+2. **No documents.** The remaining lines are parsed in one pass (`sonic-rs`, SIMD) that
+   validates all of the line but only keeps the query's fields, borrowed from the line; the
+   rest is skipped, never built.
 3. **Parallel chunks.** Files are split into byte ranges of whole lines and read on every
    core, large files included. Results are merged in file order, so `first`, `last` and row
    order don't depend on the number of threads, and `sum` is exact (Shewchuk), so its result
@@ -77,7 +78,7 @@ prompts = js.scan(
     where=js.field("type").eq("user") & js.field("message.content").is_type("string"),
 )
 
-# Files containing a text (a message id, say), without parsing.
+# Files with a line containing a text (a message id, say), without parsing.
 hits = js.search("~/.claude/projects", "9f3c2a1e-0d4b")
 ```
 
@@ -167,8 +168,8 @@ One JSON format for every binding (the Python builders produce it, and accept it
 
 A path the line doesn't have is *missing*: `null` in a result, false in a comparison. Strings
 are unescaped; arrays and objects come back as values (Python lists/dicts, JSON in the CLI).
-One query can't use the same position both as an object key and as an array index
-(`a.b` and `a[0]`).
+A path that runs into another type (`a.b` where `a` is a string, an array or `null`, or a
+line that isn't an object) is missing too. Of duplicate keys in an object, the last counts.
 
 ### Predicates
 
@@ -186,7 +187,8 @@ One query can't use the same position both as an object key and as an array inde
 
 Comparison values are scalars. A comparison with a missing value is false, so `ne` doesn't
 match lines without the field; `not` + `eq` does. Values of different types don't compare
-(`"1"` vs `1`: false for every operator).
+(`"1"` vs `1`: false for every operator); integers and floats compare exactly (no rounding of
+large integers). The file (`{"kind": "file"}`) compares as its path.
 
 ### Aggregates
 
@@ -202,25 +204,32 @@ match lines without the field; `not` + `eq` does. Values of different types don'
 | `distinct` | distinct present, non-null values, in order of first appearance (a list) |
 
 Groups come in the order their first line appears; a missing group key value groups under
-`null`. Without `group_by` there is one row, even when no line matches.
+`null`. Without `group_by` there is one row, even when no line matches. Arrays and objects
+(as group keys, `distinct` values or in `min`/`max`) are compared by their JSON text as
+written: `[1,2]` and `[1, 2]` are two values.
 
 ## Reading
 
 - **Lines** end with `\n`; a trailing `\r` is dropped, blank lines are skipped (but counted for
   line numbers), a UTF-8 byte order mark at the start of a file is ignored.
-- **Invalid lines** (not JSON) don't fail a query: they are counted in `stats.invalid` and left
-  out. A line is only parsed when the query reads fields and it passes the prefilter, so a
-  query reading no fields doesn't notice invalid lines.
-- **Unreadable files** are listed in `stats.errors`, also not fatal.
+- **Invalid lines** don't fail a query: they are counted in `stats.invalid` and left out. A
+  line is valid when all of it is valid JSON (a line cut off by a crash isn't, even if the
+  fields a query reads are complete). A line is only parsed when the query reads fields and
+  it passes the prefilter, so a query reading no fields doesn't notice invalid lines.
+- **Unreadable files** are listed in `stats.errors`, also not fatal, as are paths that aren't
+  regular files (pipes, devices: they can't be split into chunks).
 - **Files** are read in their listed order; directories are walked recursively in name order,
   symlinked directories are not followed.
-- **The prefilter** only uses text that every JSON writer writes as is: printable ASCII
-  without `"`, `\` and `/`. A writer may still escape any character (`"user"`); nobody
-  does that to ASCII letters in practice, but for such input pass `prefilter=False`.
+- **The prefilter** only uses text that JSON writers put down as is: ASCII letters, digits,
+  space and `` !#$%()*+,-.:;?@[]^_`{|}~ ``. Not `"` and `\` (always escaped), `/` (PHP), `<`,
+  `>`, `&` (Go, Rails, Gson), `=` and `'` (Gson), or non-ASCII (Python's `ensure_ascii`). A
+  writer may still escape any character (`"\u0075ser"`); nobody does that to ASCII letters in
+  practice, but for such input pass `prefilter=False`.
 - **`mmap`** maps files instead of reading them, which skips copying from the page cache:
-  about twice as fast with many threads. Off by default: if another process truncates a file
-  while it is mapped, reading past the new end kills the process (SIGBUS). Appending is fine,
-  so it suits append-only logs and transcripts.
+  faster with many threads. Off by default, because the files must not be truncated or
+  rewritten while they are scanned: a mapped read past a file's new end kills the process
+  (SIGBUS). Appending is fine, so it suits append-only logs and transcripts. In Rust,
+  `Mmap::on()` is `unsafe` for that reason.
 - **Chunks** are 256 KiB when reading (small reads stay in the CPU cache) and 8 MiB with
   `mmap`. A file that grows while it is scanned is read up to its size when the scan started.
 
@@ -231,7 +240,7 @@ cargo test -p jsonlscan -p jsonlscan-cli      # core and CLI; PROPTEST_CASES=500
 cargo bench -p jsonlscan                       # synthetic benchmark (criterion)
 cd crates/jsonlscan-py && uv sync && uv run pytest
 cd crates/jsonlscan-node && npm ci && npm run build:debug && node --test test.mjs
-cd crates/jsonlscan-py && uv run --with orjson python ../../scripts/bench.py DIR   # vs Python + orjson
+cd crates/jsonlscan-py && uv run --group bench python ../../scripts/bench.py DIR   # vs Python + orjson
 ```
 
 ## License

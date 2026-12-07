@@ -33,7 +33,7 @@ jobs:
       - name: ty
         working-directory: crates/jsonlscan-py
         run: |
-          uv sync
+          uv sync --group bench
           uvx ty check python tests ../../scripts --python .venv
 
   rust:

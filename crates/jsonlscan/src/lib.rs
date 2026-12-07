@@ -25,6 +25,7 @@
 mod agg;
 mod error;
 mod exec;
+mod extract;
 mod fsum;
 mod path;
 mod plan;
@@ -36,5 +37,5 @@ pub use error::{Error, FileError, SpecError};
 pub use exec::{Matches, Stats, Table, aggregate, scan, search};
 pub use path::{FieldPath, Segment};
 pub use query::{AggOp, Aggregate, AggregateQuery, Expr, Predicate, SelectQuery};
-pub use source::Options;
+pub use source::{Mmap, Options};
 pub use value::{Value, ValueType};

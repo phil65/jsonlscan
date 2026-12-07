@@ -3,73 +3,52 @@
 //!
 //! The algorithm and its final rounding follow CPython's `math.fsum`.
 
-/// A sum kept exactly as non-overlapping partials, smallest first.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ExactSum {
-    partials: Vec<f64>,
-    /// The sum of the infinite and NaN inputs (they can't be kept exactly).
-    special: f64,
-    /// Whether an intermediate sum of finite inputs overflowed.
-    overflow: bool,
-}
+/// Inputs at least this large are summed scaled down by [`SCALE`], so no intermediate sum of
+/// either part can overflow (with fewer than 2^23 such inputs).
+const HUGE: f64 = 1.071_508_607_186_267_3e301; // 2^1000
+/// 2^-100: exact for every input at least [`HUGE`].
+const SCALE: f64 = 7.888_609_052_210_118e-31;
 
-impl ExactSum {
-    pub(crate) fn add(&mut self, mut x: f64) {
-        if !x.is_finite() {
-            self.special += x;
-            return;
-        }
+/// An exact sum as non-overlapping partials, smallest first.
+#[derive(Debug, Clone, Default)]
+struct Partials(Vec<f64>);
+
+impl Partials {
+    /// Add a finite `x`. The magnitudes involved stay far from overflow (see [`HUGE`]).
+    fn add(&mut self, mut x: f64) {
         let mut i = 0;
-        for j in 0..self.partials.len() {
-            let mut y = self.partials[j];
+        for j in 0..self.0.len() {
+            let mut y = self.0[j];
             if x.abs() < y.abs() {
                 std::mem::swap(&mut x, &mut y);
             }
             let hi = x + y;
             let lo = y - (hi - x);
             if lo != 0.0 {
-                self.partials[i] = lo;
+                self.0[i] = lo;
                 i += 1;
             }
             x = hi;
         }
-        self.partials.truncate(i);
-        if x.is_finite() {
-            if x != 0.0 || self.partials.is_empty() {
-                self.partials.push(x);
-            }
-        } else {
-            // Finite inputs whose sum leaves f64: the result is that infinity.
-            self.overflow = true;
-            self.special += x;
+        self.0.truncate(i);
+        if x != 0.0 || self.0.is_empty() {
+            self.0.push(x);
         }
     }
 
-    pub(crate) fn merge(&mut self, other: Self) {
-        for p in other.partials {
-            self.add(p);
-        }
-        self.special += other.special;
-        self.overflow |= other.overflow;
-    }
-
-    /// The exact sum, rounded to the nearest f64 (ties to even).
-    pub(crate) fn value(&self) -> f64 {
-        if self.special != 0.0 || self.special.is_nan() || self.overflow {
-            return self.special;
-        }
-        let mut n = self.partials.len();
-        if n == 0 {
+    /// The exact sum, rounded to the nearest f64 (ties to even), as CPython's `math.fsum`.
+    fn value(&self) -> f64 {
+        let partials = &self.0;
+        let Some(mut n) = partials.len().checked_sub(1) else {
             return 0.0;
-        }
-        n -= 1;
-        let mut hi = self.partials[n];
+        };
+        let mut hi = partials[n];
         let mut lo = 0.0;
         // Sum from the top until the result is inexact.
         while n > 0 {
             let x = hi;
             n -= 1;
-            let y = self.partials[n];
+            let y = partials[n];
             hi = x + y;
             let yr = hi - x;
             lo = y - yr;
@@ -78,10 +57,7 @@ impl ExactSum {
             }
         }
         // Half-way case: round the way the remaining partials point.
-        if n > 0
-            && ((lo < 0.0 && self.partials[n - 1] < 0.0)
-                || (lo > 0.0 && self.partials[n - 1] > 0.0))
-        {
+        if n > 0 && ((lo < 0.0 && partials[n - 1] < 0.0) || (lo > 0.0 && partials[n - 1] > 0.0)) {
             let y = lo * 2.0;
             let x = hi + y;
             let yr = x - hi;
@@ -90,6 +66,58 @@ impl ExactSum {
             }
         }
         hi
+    }
+}
+
+/// An exact sum of floats: the result doesn't depend on the order of the inputs or on how
+/// they were split and merged.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExactSum {
+    /// Inputs below [`HUGE`].
+    small: Partials,
+    /// Inputs from [`HUGE`] up, times [`SCALE`].
+    huge: Partials,
+    /// The sum of the infinite and NaN inputs (they can't be kept exactly).
+    special: f64,
+    /// Whether there was an infinite or NaN input.
+    has_special: bool,
+}
+
+impl ExactSum {
+    pub(crate) fn add(&mut self, x: f64) {
+        if !x.is_finite() {
+            self.special += x;
+            self.has_special = true;
+        } else if x.abs() >= HUGE {
+            self.huge.add(x * SCALE);
+        } else {
+            self.small.add(x);
+        }
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        for p in other.small.0 {
+            self.small.add(p);
+        }
+        for p in other.huge.0 {
+            self.huge.add(p);
+        }
+        self.special += other.special;
+        self.has_special |= other.has_special;
+    }
+
+    /// The sum, rounded once (or twice when inputs from 2^1000 up are involved, both exact
+    /// parts rounded before they are combined: still independent of order).
+    pub(crate) fn value(&self) -> f64 {
+        if self.has_special {
+            return self.special;
+        }
+        let small = self.small.value();
+        if self.huge.0.is_empty() {
+            return small;
+        }
+        // Overflows to infinity when the true sum is out of range.
+        self.huge.value() / SCALE + small
     }
 }
 
@@ -147,6 +175,29 @@ mod tests {
         assert!(fsum(&[1.0, f64::NAN]).is_nan());
         assert_eq!(fsum(&[1.0, f64::INFINITY]), f64::INFINITY);
         assert!(fsum(&[f64::INFINITY, f64::NEG_INFINITY]).is_nan());
+    }
+
+    #[test]
+    fn huge_values_neither_poison_nor_depend_on_order() {
         assert_eq!(fsum(&[f64::MAX, f64::MAX]), f64::INFINITY);
+        assert_eq!(fsum(&[f64::MAX, f64::MAX, 1.0]), f64::INFINITY);
+        assert_eq!(fsum(&[-f64::MAX, -f64::MAX]), f64::NEG_INFINITY);
+        // The true sum is 0, however it is split.
+        let values = [f64::MAX, f64::MAX, -f64::MAX, -f64::MAX, 1.5];
+        for cut in 0..=values.len() {
+            let mut left = ExactSum::default();
+            values[..cut].iter().for_each(|v| left.add(*v));
+            let mut right = ExactSum::default();
+            values[cut..].iter().for_each(|v| right.add(*v));
+            left.merge(right);
+            assert_eq!(left.value(), 1.5, "split at {cut}");
+        }
+        assert_eq!(fsum(&[f64::MAX, -f64::MAX / 2.0]), f64::MAX / 2.0);
+    }
+
+    #[test]
+    fn scale_constants_are_powers_of_two() {
+        assert_eq!(HUGE, 2.0_f64.powi(1000));
+        assert_eq!(SCALE, 2.0_f64.powi(-100));
     }
 }

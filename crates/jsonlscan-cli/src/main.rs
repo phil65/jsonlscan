@@ -86,7 +86,8 @@ struct Files {
     /// Chunk size in bytes (default: 256 KiB, 8 MiB with --mmap).
     #[arg(long)]
     chunk_size: Option<usize>,
-    /// Map files instead of reading them (faster; only for files nobody truncates meanwhile).
+    /// Map files instead of reading them (faster; only for files nobody truncates or rewrites
+    /// while they are scanned, appending is fine).
     #[arg(long)]
     mmap: bool,
     /// Parse every line, without the byte prefilter.
@@ -122,7 +123,13 @@ impl Files {
                     .collect()
             },
             recursive: !self.no_recursive,
-            mmap: self.mmap,
+            // SAFETY: --mmap is the user's opt-in; its help states the contract (no truncating
+            // or rewriting the files while they are scanned).
+            mmap: if self.mmap {
+                unsafe { jsonlscan::Mmap::on() }
+            } else {
+                jsonlscan::Mmap::OFF
+            },
         }
     }
 }

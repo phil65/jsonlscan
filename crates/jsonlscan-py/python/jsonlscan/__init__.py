@@ -218,7 +218,8 @@ def scan(
         extensions: File extensions taken from directories; ``None`` for every file.
         recursive: Search subdirectories.
         mmap: Map files instead of reading them: faster, but only for files nobody truncates
-            while they are scanned (a mapped read past a file's new end kills the process).
+            or rewrites while they are scanned (appending is fine); a mapped read past a file's
+            new end kills the process.
 
     Returns:
         A table with one row per matching line; missing values are ``None``.
@@ -321,10 +322,10 @@ def search(
     recursive: bool = True,
     mmap: bool = False,
 ) -> Matches:
-    """The files containing ``needle`` (compared as bytes, no parsing), in listing order.
+    """The files with a line containing ``needle`` (bytes, no parsing), in listing order.
 
     Raises:
-        ValueError: ``needle`` is empty.
+        ValueError: ``needle`` is empty or contains a line break.
     """
     data = needle.encode() if isinstance(needle, str) else needle
     files, stats = _jsonlscan.search(

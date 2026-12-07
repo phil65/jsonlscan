@@ -27,7 +27,9 @@ Homepage = "https://github.com/phil65/jsonlscan"
 Repository = "https://github.com/phil65/jsonlscan"
 
 [dependency-groups]
-dev = ["orjson>=3.10", "pytest>=9.0"]
+dev = ["pytest>=9.0"]
+# For scripts/bench.py; orjson has no free-threaded build.
+bench = ["orjson>=3.10"]
 
 [tool.maturin]
 features = ["pyo3/extension-module"]

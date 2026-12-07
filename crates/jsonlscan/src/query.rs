@@ -195,10 +195,12 @@ impl Serialize for Expr {
         match self {
             // The string form when it can say it (no empty keys), else the list form.
             Self::Field(path) => {
-                let plain = path
-                    .segments()
-                    .iter()
-                    .all(|s| !matches!(s, Segment::Key(k) if k.is_empty()));
+                // The string form can't start with an index or hold an empty key.
+                let plain = matches!(path.segments().first(), Some(Segment::Key(_)))
+                    && path
+                        .segments()
+                        .iter()
+                        .all(|s| !matches!(s, Segment::Key(k) if k.is_empty()));
                 if plain {
                     serializer.serialize_str(&path.to_string())
                 } else {
@@ -618,6 +620,17 @@ mod tests {
         assert_eq!(e, Expr::field("ts").slice(0, Some(10)));
         let e: Expr = serde_json::from_str(r#"{"kind":"file"}"#).unwrap();
         assert_eq!(e, Expr::File);
+        // Every form survives a round trip, a leading index included.
+        for spec in [
+            r#"[0, "text"]"#,
+            r#"["", "a"]"#,
+            r#""a.b[2]""#,
+            r#"["a.b", 0]"#,
+        ] {
+            let e: Expr = serde_json::from_str(spec).unwrap();
+            let again: Expr = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+            assert_eq!(e, again, "{spec}");
+        }
     }
 
     #[test]

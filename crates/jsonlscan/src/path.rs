@@ -86,8 +86,10 @@ impl FieldPath {
                         return Err(err("empty key"));
                     }
                     after_index = false;
-                    if chars.peek().is_none() {
-                        return Err(err("trailing dot"));
+                    match chars.peek() {
+                        None => return Err(err("trailing dot")),
+                        Some('[') => return Err(err("empty key")),
+                        Some(_) => {}
                     }
                 }
                 '[' => {
@@ -265,7 +267,8 @@ mod tests {
     #[test]
     fn rejects_malformed_paths() {
         for bad in [
-            "", ".a", "a.", "a..b", "[0]", "a[", "a[x]", "a[]", "a]", "a[0]b", "a\\",
+            "", ".a", "a.", "a..b", "[0]", "a[", "a[x]", "a[]", "a]", "a[0]b", "a\\", "a.[0]",
+            "a[0].[1]",
         ] {
             assert!(FieldPath::parse(bad).is_err(), "{bad:?} should be rejected");
         }

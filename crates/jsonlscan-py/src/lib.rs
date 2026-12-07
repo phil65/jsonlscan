@@ -191,7 +191,13 @@ fn options(
         prefilter,
         extensions,
         recursive,
-        mmap,
+        // SAFETY: `mmap=True` is the caller's opt-in; the Python docstrings state the contract
+        // (no truncating or rewriting the files while they are scanned).
+        mmap: if mmap {
+            unsafe { jsonlscan::Mmap::on() }
+        } else {
+            jsonlscan::Mmap::OFF
+        },
     }
 }
 

@@ -5,74 +5,24 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use memchr::memmem::Finder;
-use sonic_rs::{LazyValue, PointerNode, PointerTree};
+use sonic_rs::LazyValue;
 
-use crate::error::SpecError;
-use crate::path::{FieldPath, Segment};
+use crate::extract::PathTree;
+use crate::path::FieldPath;
 use crate::query::{Expr, Predicate};
 use crate::value::{Val, ValRef, Value, ValueType, compare};
 
 /// The fields a query reads, each at a slot of the per-line value list.
 pub(crate) struct Fields {
     paths: Vec<FieldPath>,
-    /// The paths as sonic-rs pointers, for looking them up one by one.
-    pointers: Vec<Vec<PointerNode>>,
-    tree: PointerTree,
-}
-
-/// A node of the path trie used to check that no position is used both as an object key and
-/// as an array index (sonic-rs's tree can't hold both).
-#[derive(Default)]
-struct TrieNode {
-    keys: Vec<(String, TrieNode)>,
-    indices: Vec<(usize, TrieNode)>,
-}
-
-impl TrieNode {
-    fn insert(&mut self, segments: &[Segment], path: &FieldPath) -> Result<(), SpecError> {
-        let Some((first, rest)) = segments.split_first() else {
-            return Ok(());
-        };
-        let child = match first {
-            Segment::Key(key) => {
-                if !self.indices.is_empty() {
-                    return Err(conflict(path));
-                }
-                if let Some(pos) = self.keys.iter().position(|(k, _)| k == key) {
-                    &mut self.keys[pos].1
-                } else {
-                    self.keys.push((key.clone(), Self::default()));
-                    &mut self.keys.last_mut().expect("just pushed").1
-                }
-            }
-            Segment::Index(index) => {
-                if !self.keys.is_empty() {
-                    return Err(conflict(path));
-                }
-                if let Some(pos) = self.indices.iter().position(|(i, _)| i == index) {
-                    &mut self.indices[pos].1
-                } else {
-                    self.indices.push((*index, Self::default()));
-                    &mut self.indices.last_mut().expect("just pushed").1
-                }
-            }
-        };
-        child.insert(rest, path)
-    }
-}
-
-fn conflict(path: &FieldPath) -> SpecError {
-    SpecError::new(format!(
-        "field {path}: one query can't use the same position both as an object key and as an array index"
-    ))
+    tree: PathTree,
 }
 
 impl Fields {
     fn new() -> Self {
         Self {
             paths: Vec::new(),
-            pointers: Vec::new(),
-            tree: PointerTree::new(),
+            tree: PathTree::default(),
         }
     }
 
@@ -85,54 +35,18 @@ impl Fields {
         self.paths.len() - 1
     }
 
-    fn build(mut self) -> Result<Self, SpecError> {
-        let mut trie = TrieNode::default();
-        for path in &self.paths {
-            trie.insert(path.segments(), path)?;
-        }
-        self.pointers = self
-            .paths
-            .iter()
-            .map(|path| {
-                path.segments()
-                    .iter()
-                    .map(|s| match s {
-                        Segment::Key(k) => PointerNode::Key(k.clone().into()),
-                        Segment::Index(i) => PointerNode::Index(*i),
-                    })
-                    .collect()
-            })
-            .collect();
-        let mut tree = PointerTree::new();
-        for nodes in &self.pointers {
-            tree.add_path(nodes.iter());
-        }
-        self.tree = tree;
-        Ok(self)
+    fn build(mut self) -> Self {
+        self.tree = PathTree::new(&self.paths);
+        self
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.paths.is_empty()
     }
 
-    /// Extract the fields of a line. `None` when the line isn't valid JSON.
+    /// Extract the fields of a line, validating all of it. `None` when it isn't valid JSON.
     pub(crate) fn extract<'a>(&self, line: &'a [u8]) -> Option<Vec<Option<LazyValue<'a>>>> {
-        match sonic_rs::get_many(line, &self.tree) {
-            Ok(values) => Some(values),
-            // `get_many` also fails when a path runs into the wrong type (a key looked up in a
-            // string, array or null, or a line that isn't an object), not only on invalid
-            // JSON. Tell the two apart, then look the paths up one by one: a mismatch is a
-            // missing value.
-            Err(_) => {
-                sonic_rs::from_slice::<serde::de::IgnoredAny>(line).ok()?;
-                Some(
-                    self.pointers
-                        .iter()
-                        .map(|nodes| sonic_rs::get(line, nodes.iter()).ok())
-                        .collect(),
-                )
-            }
-        }
+        self.tree.extract(line)
     }
 }
 
@@ -177,7 +91,8 @@ pub(crate) enum CPred {
 /// What is known about the line being evaluated.
 pub(crate) struct LineCtx<'a> {
     pub line: &'a [u8],
-    pub file: u32,
+    /// The path of the file the line is in.
+    pub file: &'a str,
     /// 1-based; 0 when the query doesn't use line numbers.
     pub line_no: u64,
     pub offset: u64,
@@ -194,7 +109,7 @@ impl CExpr {
     pub(crate) fn eval<'a>(&self, ctx: &'a LineCtx<'a>) -> Option<ValRef<'a>> {
         match self {
             Self::Slot(i) => ctx.slots[*i].clone(),
-            Self::File => Some(ValRef::File(ctx.file)),
+            Self::File => Some(ValRef::Str(Cow::Borrowed(ctx.file))),
             Self::Line => Some(ValRef::Int(i64::try_from(ctx.line_no).unwrap_or(i64::MAX))),
             Self::Offset => Some(ValRef::Int(i64::try_from(ctx.offset).unwrap_or(i64::MAX))),
             Self::Raw => Some(ValRef::Str(ctx.raw())),
@@ -240,7 +155,7 @@ impl CPred {
             Self::Exists(expr) => expr.eval(ctx).is_some(),
             Self::IsType(expr, value_type) => expr
                 .eval(ctx)
-                .is_some_and(|v| v.value_type() == Some(*value_type)),
+                .is_some_and(|v| v.value_type() == *value_type),
             Self::Contains(expr, needle) => str_test(expr, ctx, |s| s.contains(needle.as_str())),
             Self::StartsWith(expr, prefix) => {
                 str_test(expr, ctx, |s| s.starts_with(prefix.as_str()))
@@ -324,48 +239,112 @@ impl Compiler {
     }
 
     /// The fields to extract, and whether line numbers are needed.
-    pub(crate) fn finish(self) -> Result<(Fields, bool), SpecError> {
-        Ok((self.fields.build()?, self.uses_line))
+    pub(crate) fn finish(self) -> (Fields, bool) {
+        (self.fields.build(), self.uses_line)
     }
 }
 
-/// Byte strings a line must contain to possibly match: all groups, any member of each.
+/// One check of the prefilter: the line contains any of these literals. One SIMD `memmem`
+/// pass per literal beats a multi-pattern search here: JSON literals start with `"`, the most
+/// common byte, which defeats Aho-Corasick's prefilter (measured 2x slower), while `memmem`
+/// looks for the literal's rarest byte.
+struct Check(Vec<Finder<'static>>);
+
+/// Byte strings a line must contain to possibly match: every check, any literal of each.
 pub(crate) struct Prefilter {
-    groups: Vec<Vec<Finder<'static>>>,
+    checks: Vec<Check>,
 }
 
 impl Prefilter {
-    /// The requirements `pred` implies. Only text that every JSON writer puts down
-    /// byte-for-byte is used: printable ASCII without `"`, `\` and `/`, which no writer has a
-    /// reason to escape (`ensure_ascii` escapes non-ASCII, some escape `/`).
+    /// The requirements `pred` implies, only from text every JSON writer puts down byte for
+    /// byte ([`literal_safe`]).
     pub(crate) fn new(pred: &Predicate) -> Self {
-        let mut groups: Vec<Vec<Vec<u8>>> = requirements(pred);
-        // Longer literals are rarer: check those groups first.
-        groups.sort_by_key(|g| std::cmp::Reverse(g.iter().map(Vec::len).min().unwrap_or(0)));
-        Self {
-            groups: groups
-                .into_iter()
-                .map(|g| g.iter().map(|lit| Finder::new(lit).into_owned()).collect())
-                .collect(),
+        let mut groups = requirements(pred);
+        for group in &mut groups {
+            group.literals.sort();
+            group.literals.dedup();
         }
+        let mut seen = std::collections::HashSet::new();
+        groups.retain(|g| seen.insert(g.literals.clone()));
+        // Values before keys (a key is on most lines, a value rarely), then rarer (longer)
+        // literals first. A line fails on the first check it misses.
+        groups.sort_by_key(|g| {
+            (
+                g.key,
+                std::cmp::Reverse(g.literals.iter().map(Vec::len).min().unwrap_or(0)),
+            )
+        });
+
+        let checks = groups
+            .into_iter()
+            .filter(|g| !g.literals.is_empty())
+            .map(|g| {
+                Check(
+                    g.literals
+                        .iter()
+                        .map(|l| Finder::new(l).into_owned())
+                        .collect(),
+                )
+            })
+            .collect();
+        Self { checks }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.groups.is_empty()
+        self.checks.is_empty()
     }
 
     pub(crate) fn passes(&self, line: &[u8]) -> bool {
-        self.groups
+        self.checks
             .iter()
-            .all(|group| group.iter().any(|f| f.find(line).is_some()))
+            .all(|Check(finders)| finders.iter().any(|f| f.find(line).is_some()))
     }
 }
 
+/// Text every JSON writer puts down byte for byte: ASCII letters, digits, space and the
+/// punctuation no common writer escapes. Left out: `"` and `\` (always escaped), `/` (PHP),
+/// `<`, `>`, `&` (Go, Rails, Gson), `=` and `'` (Gson); non-ASCII (Python's `ensure_ascii`).
 fn literal_safe(text: &str) -> bool {
     !text.is_empty()
-        && text
-            .bytes()
-            .all(|b| (0x20..=0x7e).contains(&b) && !matches!(b, b'"' | b'\\' | b'/'))
+        && text.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b' ' | b'!'
+                        | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'+'
+                        | b','
+                        | b'-'
+                        | b'.'
+                        | b':'
+                        | b';'
+                        | b'?'
+                        | b'@'
+                        | b'['
+                        | b']'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'{'
+                        | b'|'
+                        | b'}'
+                        | b'~'
+                )
+        })
+}
+
+/// Whether the value of `expr` is (part of) a field's string.
+fn field_based(expr: &Expr) -> bool {
+    match expr {
+        Expr::Field(_) => true,
+        Expr::Slice { expr, .. } => field_based(expr),
+        _ => false,
+    }
 }
 
 /// The key of a plain field expression, as it appears in the line (`"key"`).
@@ -388,23 +367,45 @@ fn string_literal(value: &Value) -> Option<Vec<u8>> {
     }
 }
 
-/// AND of OR-groups of byte strings.
-fn requirements(pred: &Predicate) -> Vec<Vec<Vec<u8>>> {
-    let with_key = |expr: &Expr, mut groups: Vec<Vec<Vec<u8>>>| {
+/// Bytes a line must contain: any of `literals`.
+#[derive(Debug)]
+struct Group {
+    literals: Vec<Vec<u8>>,
+    /// Whether this is a field's key (on most lines) rather than a value.
+    key: bool,
+}
+
+impl Group {
+    fn value(literals: Vec<Vec<u8>>) -> Self {
+        Self {
+            literals,
+            key: false,
+        }
+    }
+}
+
+/// The requirements of a predicate: all groups.
+fn requirements(pred: &Predicate) -> Vec<Group> {
+    // The field's key comes after the value: an `or` takes each branch's first group.
+    let with_key = |expr: &Expr, value: Option<Vec<Vec<u8>>>| {
+        let mut groups: Vec<Group> = value.into_iter().map(Group::value).collect();
         if let Some(key) = key_literal(expr) {
-            groups.push(vec![key]);
+            groups.push(Group {
+                literals: vec![key],
+                key: true,
+            });
         }
         groups
     };
     let plain_field = |expr: &Expr| matches!(expr, Expr::Field(_));
     match pred {
         Predicate::Eq { expr, value } => {
-            let value_group = if plain_field(expr) {
-                string_literal(value).map(|l| vec![l])
+            let literal = if plain_field(expr) {
+                string_literal(value)
             } else {
                 None
             };
-            with_key(expr, value_group.into_iter().collect())
+            with_key(expr, literal.map(|l| vec![l]))
         }
         Predicate::In { expr, values } => {
             let literals: Option<Vec<Vec<u8>>> = if plain_field(expr) {
@@ -412,8 +413,7 @@ fn requirements(pred: &Predicate) -> Vec<Vec<Vec<u8>>> {
             } else {
                 None
             };
-            let value_group = literals.filter(|l| !l.is_empty());
-            with_key(expr, value_group.into_iter().collect())
+            with_key(expr, literals.filter(|l| !l.is_empty()))
         }
         Predicate::Ne { expr, .. }
         | Predicate::Lt { expr, .. }
@@ -421,7 +421,7 @@ fn requirements(pred: &Predicate) -> Vec<Vec<Vec<u8>>> {
         | Predicate::Gt { expr, .. }
         | Predicate::Gte { expr, .. }
         | Predicate::Exists { expr }
-        | Predicate::IsType { expr, .. } => with_key(expr, Vec::new()),
+        | Predicate::IsType { expr, .. } => with_key(expr, None),
         Predicate::Contains { expr, value }
         | Predicate::StartsWith { expr, value }
         | Predicate::EndsWith { expr, value } => {
@@ -435,34 +435,35 @@ fn requirements(pred: &Predicate) -> Vec<Vec<Vec<u8>>> {
                 (Expr::Field(_), Predicate::EndsWith { .. }) if literal_safe(value) => {
                     Some(format!("{value}\"").into_bytes())
                 }
-                (Expr::Field(_) | Expr::Slice { .. }, Predicate::Contains { .. })
-                    if literal_safe(value) =>
-                {
+                (_, Predicate::Contains { .. }) if field_based(expr) && literal_safe(value) => {
                     Some(value.as_bytes().to_vec())
                 }
                 _ => None,
             };
-            with_key(expr, literal.map(|l| vec![l]).into_iter().collect())
+            with_key(expr, literal.map(|l| vec![l]))
         }
         Predicate::And { args } => args.iter().flat_map(requirements).collect(),
         Predicate::Or { args } => {
-            // Any branch may match: one group with a requirement of each branch. Only when
-            // every branch has one.
+            // Any branch may match: one group with the first requirement of each branch. Only
+            // when every branch has one.
             if args.is_empty() {
                 return Vec::new();
             }
-            let mut group = Vec::new();
+            let mut merged = Group {
+                literals: Vec::new(),
+                key: true,
+            };
             for arg in args {
-                let reqs = requirements(arg);
-                let Some(first) = reqs.into_iter().next() else {
+                let Some(first) = requirements(arg).into_iter().next() else {
                     return Vec::new();
                 };
-                group.extend(first);
+                merged.literals.extend(first.literals);
+                merged.key &= first.key;
             }
-            vec![group]
+            vec![merged]
         }
         Predicate::Not { .. } => Vec::new(),
-        Predicate::LineContains { value } => vec![vec![value.as_bytes().to_vec()]],
+        Predicate::LineContains { value } => vec![Group::value(vec![value.as_bytes().to_vec()])],
     }
 }
 
@@ -474,7 +475,8 @@ mod tests {
         requirements(pred)
             .into_iter()
             .map(|g| {
-                g.into_iter()
+                g.literals
+                    .into_iter()
                     .map(|l| String::from_utf8(l).unwrap())
                     .collect()
             })
@@ -496,6 +498,12 @@ mod tests {
         assert_eq!(lits(&p), [vec!["\"a\""]]);
         let p = Expr::field("a").eq("x/y");
         assert_eq!(lits(&p), [vec!["\"a\""]]);
+        // Go and Gson escape these.
+        for text in ["a<b", "a&b", "a=b", "it's"] {
+            assert_eq!(lits(&Expr::field("a").eq(text)), [vec!["\"a\""]], "{text}");
+        }
+        // Not from the line: no literal.
+        assert!(lits(&Expr::File.slice(0, Some(4)).contains("logs")).is_empty());
         // Numbers can be written in several ways.
         let p = Expr::field("n").eq(3_i64);
         assert_eq!(lits(&p), [vec!["\"n\""]]);
@@ -512,6 +520,23 @@ mod tests {
     }
 
     #[test]
+    fn values_are_checked_before_keys() {
+        let p = Expr::field("message_type")
+            .eq("ab")
+            .and(Expr::field("ts").gte("2026"));
+        let prefilter = Prefilter::new(&p);
+        // "ab" (value) first, though the keys are longer; "ts" once though implied twice.
+        assert_eq!(prefilter.checks.len(), 3);
+        assert!(prefilter.passes(br#"{"message_type":"ab","ts":"2027"}"#));
+        assert!(!prefilter.passes(br#"{"message_type":"cd","ts":"2027"}"#));
+        let p = Expr::field("type").is_in(["user", "assistant"]);
+        let prefilter = Prefilter::new(&p);
+        assert_eq!(prefilter.checks[0].0.len(), 2);
+        assert!(prefilter.passes(br#"{"type":"assistant"}"#));
+        assert!(!prefilter.passes(br#"{"type":"system"}"#));
+    }
+
+    #[test]
     fn slices_keep_chars() {
         assert_eq!(
             slice_chars(Cow::Borrowed("2026-12-07T01"), 0, Some(10)),
@@ -520,18 +545,5 @@ mod tests {
         assert_eq!(slice_chars(Cow::Borrowed("äöü"), 1, Some(2)), "ö");
         assert_eq!(slice_chars(Cow::Borrowed("abc"), 5, None), "");
         assert_eq!(slice_chars(Cow::Borrowed("abc"), 2, Some(1)), "");
-    }
-
-    #[test]
-    fn key_and_index_at_one_position_conflict() {
-        let mut c = Compiler::new();
-        c.expr(&Expr::field("a.b"));
-        c.expr(&Expr::field("a[0]"));
-        assert!(c.finish().is_err());
-        let mut c = Compiler::new();
-        c.expr(&Expr::field("a.b"));
-        c.expr(&Expr::field("a"));
-        c.expr(&Expr::field("a.c[1]"));
-        assert!(c.finish().is_ok());
     }
 }

@@ -321,11 +321,17 @@ fn raw_offset_and_parent_paths() {
 
 #[test]
 fn invalid_queries_fail_early() {
+    // Keys and indices at one position are fine: whichever the line has.
     let q = select(
         None,
         &[("a", Expr::field("a.b")), ("b", Expr::field("a[0]"))],
     );
-    assert!(jsonlscan::scan(&[], &q, &Options::default()).is_err());
+    assert!(jsonlscan::scan(&[], &q, &Options::default()).is_ok());
+    assert!(
+        serde_json::from_value::<SelectQuery>(serde_json::json!({"select": {"a": "a..b"}}))
+            .is_err()
+    );
+    assert!(jsonlscan::scan(&[], &select(None, &[]), &Options::default()).is_err());
     let q = select(None, &[("a", Expr::field("a"))]);
     assert!(
         jsonlscan::scan(
@@ -461,6 +467,8 @@ proptest! {
             .collect();
         let reference = Options { threads: Some(1), chunk_size: Some(1 << 30), prefilter: false, ..Options::default() };
         let (rows_ref, groups_ref) = run_both(&paths, &reference);
+        // SAFETY: the temp files aren't changed while they are scanned.
+        let mmap = if mmap { unsafe { jsonlscan::Mmap::on() } } else { jsonlscan::Mmap::OFF };
         let options = Options { threads: Some(threads), chunk_size: Some(chunk), prefilter: true, mmap, ..Options::default() };
         let (rows, groups) = run_both(&paths, &options);
         prop_assert_eq!(strip(rows), strip(rows_ref));
@@ -519,4 +527,166 @@ fn type_mismatches_along_a_path_are_missing_values_not_invalid_lines() {
     assert_eq!(table.rows[7][1], Value::Json(r#"{"c":1}"#.into()));
     assert_eq!(table.rows[7][2], Value::Int(1));
     assert_eq!(table.stats.invalid, 0);
+}
+
+#[test]
+fn lines_broken_after_the_read_fields_are_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write(
+        dir.path(),
+        "t.jsonl",
+        concat!(
+            r#"{"type":"user","a":1, BROKEN"#,
+            "\n",
+            r#"{"type":"user","a":2,"z":[1,2"#,
+            "\n",
+            r#"{"type":"user","a":3}"#,
+            "\n",
+        ),
+    );
+    let table = jsonlscan::scan(
+        &[file],
+        &select(None, &[("a", Expr::field("a"))]),
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(table.rows, [vec![Value::Int(3)]]);
+    assert_eq!(table.stats.invalid, 2);
+}
+
+#[test]
+fn the_file_is_a_string_in_conditions_and_aggregates() {
+    let dir = tempfile::tempdir().unwrap();
+    let z = write(dir.path(), "z.jsonl", "{\"a\":1}\n");
+    let a = write(dir.path(), "a.jsonl", "{\"a\":2}\n");
+    let files = [z, a.clone()];
+    let a_name = a.to_string_lossy().into_owned();
+    let query = select(
+        Some(Expr::File.eq(a_name.as_str())),
+        &[("a", Expr::field("a"))],
+    );
+    assert_eq!(
+        jsonlscan::scan(&files, &query, &Options::default())
+            .unwrap()
+            .rows,
+        [vec![Value::Int(2)]]
+    );
+    let query = select(
+        Some(Expr::File.ends_with("z.jsonl")),
+        &[("a", Expr::field("a"))],
+    );
+    assert_eq!(
+        jsonlscan::scan(&files, &query, &Options::default())
+            .unwrap()
+            .rows,
+        [vec![Value::Int(1)]]
+    );
+    let mut query = AggregateQuery::default();
+    query
+        .aggregate
+        .insert("min".into(), Aggregate::of(AggOp::Min, Expr::File));
+    let table = jsonlscan::aggregate(&files, &query, &Options::default()).unwrap();
+    assert_eq!(table.rows, [vec![Value::String(a_name)]]);
+}
+
+#[test]
+fn long_lines_across_many_tiny_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = "x".repeat(100_000);
+    let file = write(
+        dir.path(),
+        "l.jsonl",
+        &format!("{{\"a\":\"{long}\"}}\n{{\"a\":\"short\"}}\n"),
+    );
+    for mmap in [jsonlscan::Mmap::OFF, unsafe { jsonlscan::Mmap::on() }] {
+        let options = Options {
+            chunk_size: Some(64),
+            mmap,
+            ..Options::default()
+        };
+        let query = select(
+            None,
+            &[("n", Expr::Line), ("a", Expr::field("a").slice(0, Some(3)))],
+        );
+        let table = jsonlscan::scan(std::slice::from_ref(&file), &query, &options).unwrap();
+        assert_eq!(
+            table.rows,
+            [
+                vec![Value::Int(1), "xxx".into()],
+                vec![Value::Int(2), "sho".into()]
+            ]
+        );
+        assert_eq!(table.stats.bytes, std::fs::metadata(&file).unwrap().len());
+    }
+}
+
+#[test]
+fn byte_counts_are_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    for content in ["{\"a\":1}\r\n{\"a\":2}\r\n", "{\"a\":1}", "\n\n{\"a\":1}\n"] {
+        let file = write(dir.path(), "b.jsonl", content);
+        for chunk in [1, 3, 1 << 20] {
+            let options = Options {
+                chunk_size: Some(chunk),
+                ..Options::default()
+            };
+            let table = jsonlscan::scan(
+                std::slice::from_ref(&file),
+                &select(None, &[("a", Expr::field("a"))]),
+                &options,
+            )
+            .unwrap();
+            assert_eq!(
+                table.stats.bytes,
+                content.len() as u64,
+                "{content:?} chunk {chunk}"
+            );
+            let found = jsonlscan::search(std::slice::from_ref(&file), b"nope", &options).unwrap();
+            assert_eq!(
+                found.stats.bytes,
+                content.len() as u64,
+                "{content:?} chunk {chunk}"
+            );
+        }
+    }
+}
+
+#[test]
+fn search_needles_stay_within_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write(dir.path(), "s.jsonl", "aaaa\nbbbb\n");
+    assert!(
+        jsonlscan::search(
+            std::slice::from_ref(&file),
+            b"aaaa\nbbbb",
+            &Options::default()
+        )
+        .is_err()
+    );
+    for chunk in [1, 5, 100] {
+        let options = Options {
+            chunk_size: Some(chunk),
+            ..Options::default()
+        };
+        assert_eq!(
+            jsonlscan::search(std::slice::from_ref(&file), b"bbbb", &options)
+                .unwrap()
+                .files
+                .len(),
+            1
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn devices_and_pipes_are_reported() {
+    let table = jsonlscan::scan(
+        &[PathBuf::from("/dev/null")],
+        &select(None, &[("a", Expr::field("a"))]),
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(table.stats.errors.len(), 1);
+    assert!(table.stats.errors[0].message.contains("not a regular file"));
 }

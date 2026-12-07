@@ -107,7 +107,8 @@ fn bench(c: &mut Criterion) {
         (
             "aggregate/all threads, mmap",
             Options {
-                mmap: true,
+                // SAFETY: the corpus isn't changed while it is scanned.
+                mmap: unsafe { jsonlscan::Mmap::on() },
                 ..Options::default()
             },
         ),

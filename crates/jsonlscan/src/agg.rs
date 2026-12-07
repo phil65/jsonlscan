@@ -155,7 +155,7 @@ impl AggState {
         }
     }
 
-    pub(crate) fn finish(self, files: &[String]) -> Value {
+    pub(crate) fn finish(self) -> Value {
         match self {
             Self::Count(n) => Value::from(n),
             Self::Sum {
@@ -179,11 +179,9 @@ impl AggState {
                 }
             }
             Self::Min(v) | Self::Max(v) | Self::First(v) | Self::Last(v) => {
-                v.map_or(Value::Null, |v| v.into_value(files))
+                v.map_or(Value::Null, Val::into_value)
             }
-            Self::Distinct(set) => {
-                Value::List(set.into_iter().map(|v| v.into_value(files)).collect())
-            }
+            Self::Distinct(set) => Value::List(set.into_iter().map(Val::into_value).collect()),
         }
     }
 }
@@ -203,11 +201,11 @@ mod tests {
 
     /// Any split of the input, merged in order, gives the same result as one pass.
     fn split_invariant(op: AggOp, values: &[Option<ValRef<'_>>]) {
-        let whole = feed(op, values).finish(&[]);
+        let whole = feed(op, values).finish();
         for cut in 0..=values.len() {
             let mut left = feed(op, &values[..cut]);
             left.merge(feed(op, &values[cut..]));
-            assert_eq!(left.finish(&[]), whole, "{op:?} split at {cut}");
+            assert_eq!(left.finish(), whole, "{op:?} split at {cut}");
         }
     }
 
@@ -234,17 +232,17 @@ mod tests {
         ] {
             split_invariant(op, &values);
         }
-        assert_eq!(feed(AggOp::Count, &values).finish(&[]), Value::Int(6));
-        assert_eq!(feed(AggOp::Sum, &values).finish(&[]), Value::Float(-0.5));
-        assert_eq!(feed(AggOp::Min, &values).finish(&[]), Value::Int(-7));
+        assert_eq!(feed(AggOp::Count, &values).finish(), Value::Int(6));
+        assert_eq!(feed(AggOp::Sum, &values).finish(), Value::Float(-0.5));
+        assert_eq!(feed(AggOp::Min, &values).finish(), Value::Int(-7));
         assert_eq!(
-            feed(AggOp::Max, &values).finish(&[]),
+            feed(AggOp::Max, &values).finish(),
             Value::String("b".into())
         );
-        assert_eq!(feed(AggOp::First, &values).finish(&[]), Value::Int(3));
-        assert_eq!(feed(AggOp::Last, &values).finish(&[]), Value::Int(3));
+        assert_eq!(feed(AggOp::First, &values).finish(), Value::Int(3));
+        assert_eq!(feed(AggOp::Last, &values).finish(), Value::Int(3));
         assert_eq!(
-            feed(AggOp::Distinct, &values).finish(&[]),
+            feed(AggOp::Distinct, &values).finish(),
             Value::List(vec![
                 Value::Int(3),
                 Value::Float(0.5),
@@ -259,14 +257,14 @@ mod tests {
     fn integer_sums_stay_exact() {
         let big = [Some(ValRef::UInt(u64::MAX)), Some(ValRef::UInt(u64::MAX))];
         assert_eq!(
-            feed(AggOp::Sum, &big).finish(&[]),
+            feed(AggOp::Sum, &big).finish(),
             Value::Float(2.0 * u64::MAX as f64)
         );
         let fits = [Some(ValRef::Int(i64::MAX)), Some(ValRef::Int(1))];
         assert_eq!(
-            feed(AggOp::Sum, &fits).finish(&[]),
+            feed(AggOp::Sum, &fits).finish(),
             Value::UInt(i64::MAX as u64 + 1)
         );
-        assert_eq!(feed(AggOp::Sum, &[]).finish(&[]), Value::Int(0));
+        assert_eq!(feed(AggOp::Sum, &[]).finish(), Value::Int(0));
     }
 }

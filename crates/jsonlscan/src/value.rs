@@ -154,8 +154,6 @@ pub(crate) enum ValRef<'a> {
     Str(Cow<'a, str>),
     /// An array or object: its JSON text.
     Json(&'a str),
-    /// Index of the file the line is in.
-    File(u32),
 }
 
 /// Parse a JSON number's text: an integer when it is written as one and fits.
@@ -184,8 +182,8 @@ impl<'a> ValRef<'a> {
         })
     }
 
-    pub(crate) fn value_type(&self) -> Option<ValueType> {
-        Some(match self {
+    pub(crate) fn value_type(&self) -> ValueType {
+        match self {
             Self::Null => ValueType::Null,
             Self::Bool(_) => ValueType::Boolean,
             Self::Int(_) | Self::UInt(_) | Self::Float(_) => ValueType::Number,
@@ -197,8 +195,7 @@ impl<'a> ValRef<'a> {
                     ValueType::Object
                 }
             }
-            Self::File(_) => return None,
-        })
+        }
     }
 
     pub(crate) fn to_owned(&self) -> Val {
@@ -210,7 +207,6 @@ impl<'a> ValRef<'a> {
             Self::Float(f) => Val::Float(*f),
             Self::Str(s) => Val::Str(s.as_ref().into()),
             Self::Json(text) => Val::Json((*text).into()),
-            Self::File(i) => Val::File(*i),
         }
     }
 
@@ -232,7 +228,6 @@ pub(crate) enum Val {
     Float(f64),
     Str(Box<str>),
     Json(Box<str>),
-    File(u32),
 }
 
 impl Val {
@@ -245,12 +240,11 @@ impl Val {
             Self::Float(f) => ValRef::Float(*f),
             Self::Str(s) => ValRef::Str(Cow::Borrowed(s)),
             Self::Json(text) => ValRef::Json(text),
-            Self::File(i) => ValRef::File(*i),
         }
     }
 
-    /// The public value; files become their path.
-    pub(crate) fn into_value(self, files: &[String]) -> Value {
+    /// The public value.
+    pub(crate) fn into_value(self) -> Value {
         match self {
             Self::Null => Value::Null,
             Self::Bool(b) => Value::Bool(b),
@@ -259,7 +253,6 @@ impl Val {
             Self::Float(f) => Value::Float(f),
             Self::Str(s) => Value::String(s.into()),
             Self::Json(text) => Value::Json(text.into()),
-            Self::File(i) => Value::String(files[i as usize].clone()),
         }
     }
 
@@ -268,7 +261,8 @@ impl Val {
             Value::Null => Self::Null,
             Value::Bool(b) => Self::Bool(*b),
             Value::Int(i) => Self::Int(*i),
-            Value::UInt(u) => Self::UInt(*u),
+            // Only values above i64::MAX are UInt inside, as when parsed from a line.
+            Value::UInt(u) => i64::try_from(*u).map_or(Self::UInt(*u), Self::Int),
             Value::Float(f) => Self::Float(*f),
             Value::String(s) => Self::Str(s.as_str().into()),
             Value::Json(text) => Self::Json(text.as_str().into()),
@@ -280,7 +274,7 @@ impl Val {
 }
 
 // Identity (group keys, distinct values): the same JSON value. 1 and 1.0 are different
-// values (as written), NaN equals itself, files by index.
+// values (as written), NaN equals itself; arrays and objects by their text.
 impl PartialEq for Val {
     fn eq(&self, other: &Self) -> bool {
         same(&self.as_ref(), other)
@@ -323,10 +317,6 @@ pub(crate) fn hash_ref<H: Hasher>(value: &ValRef<'_>, state: &mut H) {
             state.write_u8(6);
             text.hash(state);
         }
-        ValRef::File(i) => {
-            state.write_u8(7);
-            i.hash(state);
-        }
     }
 }
 
@@ -340,7 +330,6 @@ pub(crate) fn same(a: &ValRef<'_>, b: &Val) -> bool {
         (ValRef::Float(x), Val::Float(y)) => x.to_bits() == y.to_bits(),
         (ValRef::Str(x), Val::Str(y)) => x.as_ref() == y.as_ref(),
         (ValRef::Json(x), Val::Json(y)) => *x == y.as_ref(),
-        (ValRef::File(x), Val::File(y)) => x == y,
         _ => false,
     }
 }
@@ -417,12 +406,40 @@ fn cmp_numbers(a: &ValRef<'_>, b: &ValRef<'_>) -> Option<Ordering> {
         (Int(_), UInt(_)) => Some(Ordering::Less),
         (UInt(_), Int(_)) => Some(Ordering::Greater),
         (Float(x), Float(y)) => x.partial_cmp(y),
-        (Int(x), Float(y)) => (*x as f64).partial_cmp(y),
-        (UInt(x), Float(y)) => (*x as f64).partial_cmp(y),
-        (Float(x), Int(y)) => x.partial_cmp(&(*y as f64)),
-        (Float(x), UInt(y)) => x.partial_cmp(&(*y as f64)),
+        (Int(x), Float(y)) => cmp_int_float(i128::from(*x), *y),
+        (UInt(x), Float(y)) => cmp_int_float(i128::from(*x), *y),
+        (Float(x), Int(y)) => cmp_int_float(i128::from(*y), *x).map(Ordering::reverse),
+        (Float(x), UInt(y)) => cmp_int_float(i128::from(*y), *x).map(Ordering::reverse),
         _ => None,
     }
+}
+
+/// An integer (from `i64` or `u64`) against a float, exactly: no rounding of the integer.
+fn cmp_int_float(int: i128, float: f64) -> Option<Ordering> {
+    if float.is_nan() {
+        return None;
+    }
+    // Every i64 and u64 is within (-2^64, 2^64).
+    const TWO_64: f64 = 18_446_744_073_709_551_616.0;
+    if float >= TWO_64 {
+        return Some(Ordering::Less);
+    }
+    if float <= -TWO_64 {
+        return Some(Ordering::Greater);
+    }
+    let whole = float.trunc();
+    // Exact: |whole| < 2^64 and it has no fraction.
+    let whole_int = whole as i128;
+    Some(int.cmp(&whole_int).then_with(|| {
+        // Same whole part: the float's fraction decides.
+        if float > whole {
+            Ordering::Less
+        } else if float < whole {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }))
 }
 
 fn is_number(v: &ValRef<'_>) -> bool {
@@ -431,7 +448,7 @@ fn is_number(v: &ValRef<'_>) -> bool {
 
 /// The comparison of predicates: numbers by value, strings by code point, booleans and
 /// nulls among themselves. `None` when the two can't be compared (different types, NaN,
-/// arrays/objects, files).
+/// arrays/objects).
 pub(crate) fn compare(a: &ValRef<'_>, b: &ValRef<'_>) -> Option<Ordering> {
     match (a, b) {
         (ValRef::Null, ValRef::Null) => Some(Ordering::Equal),
@@ -449,7 +466,6 @@ fn rank(v: &ValRef<'_>) -> u8 {
         ValRef::Int(_) | ValRef::UInt(_) | ValRef::Float(_) => 2,
         ValRef::Str(_) => 3,
         ValRef::Json(_) => 4,
-        ValRef::File(_) => 5,
     }
 }
 
@@ -462,7 +478,6 @@ pub(crate) fn total_cmp(a: &ValRef<'_>, b: &ValRef<'_>) -> Ordering {
     }
     match (a, b) {
         (ValRef::Json(x), ValRef::Json(y)) => x.cmp(y),
-        (ValRef::File(x), ValRef::File(y)) => x.cmp(y),
         (x, y) if is_number(x) => cmp_numbers(x, y).unwrap_or_else(|| {
             let x_nan = matches!(x, ValRef::Float(f) if f.is_nan());
             let y_nan = matches!(y, ValRef::Float(f) if f.is_nan());
@@ -521,6 +536,50 @@ mod tests {
         let ranks: Vec<u8> = sorted.iter().map(rank).collect();
         assert_eq!(ranks, [0, 1, 2, 2, 3, 4]);
         assert!(matches!(sorted[2], ValRef::Int(2)));
+    }
+
+    #[test]
+    fn integers_and_floats_compare_exactly() {
+        let two_53 = 9_007_199_254_740_992_i64;
+        // 2^53 + 1 isn't a float; casting it would round it to 2^53.
+        assert_eq!(
+            compare(&ValRef::Int(two_53 + 1), &ValRef::Float(two_53 as f64)),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            compare(&ValRef::Float(two_53 as f64), &ValRef::Int(two_53 + 1)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare(&ValRef::Int(3), &ValRef::Float(3.5)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare(&ValRef::Int(-3), &ValRef::Float(-3.5)),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            compare(&ValRef::UInt(u64::MAX), &ValRef::Float(1.9e19)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare(&ValRef::Int(i64::MIN), &ValRef::Float(-1e30)),
+            Some(Ordering::Greater)
+        );
+        // Transitive across kinds (min/max must not depend on order).
+        let values = [
+            ValRef::Int(two_53),
+            ValRef::Float(two_53 as f64),
+            ValRef::Int(two_53 + 1),
+        ];
+        assert_eq!(total_cmp(&values[0], &values[2]), Ordering::Less);
+        assert_eq!(total_cmp(&values[1], &values[2]), Ordering::Less);
+    }
+
+    #[test]
+    fn public_uints_are_normalized() {
+        assert_eq!(Val::from_value(&Value::UInt(5)), Val::Int(5));
+        assert_eq!(Val::from_value(&Value::UInt(u64::MAX)), Val::UInt(u64::MAX));
     }
 
     #[test]

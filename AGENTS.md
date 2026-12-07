@@ -4,15 +4,16 @@
 
 `jsonlscan` runs filter, projection and aggregation queries over JSON Lines files in parallel,
 without turning every line into a document: a byte prefilter skips lines that can't match,
-the rest are parsed only as far as the query's fields (`sonic_rs::get_many`), files are read in
-chunks on all cores, and results are merged in file order. The README is the user documentation
+the rest go through one validating parse that keeps only the query's fields (`extract`), files
+are read in chunks on all cores, and results are merged in file order. The README is the user documentation
 (spec format, semantics, benchmarks); keep it in step with behavior changes.
 
 ## Layout
 
 - `crates/jsonlscan/`: the library. `path` (field paths), `value` (values, comparison, total
   order, hashing for group keys), `query` (the public, serde-able query types = the JSON spec),
-  `plan` (compiled queries: field slots, predicates, the byte prefilter), `source` (file
+  `plan` (compiled queries: field slots, predicates, the byte prefilter), `extract` (the
+  validating one-pass field extraction: a serde seed over the path tree), `source` (file
   listing, chunking, reading/mapping), `agg` (aggregate states with an ordered merge), `fsum`
   (exact float sums), `exec` (`scan`, `aggregate`, `search`).
   Tests: unit tests per module, `tests/scan.rs` end to end plus a property test (any chunk size,
@@ -41,7 +42,7 @@ cd crates/jsonlscan-py && uv sync && uv run pytest -q
 uv sync --reinstall-package jsonlscan          # after Rust changes
 UV_PROJECT_ENVIRONMENT=.venv-ft uv sync -p 3.14t && UV_PROJECT_ENVIRONMENT=.venv-ft uv run -p 3.14t pytest -q
 uvx ruff format crates/jsonlscan-py scripts && uvx ruff check crates/jsonlscan-py scripts
-cd crates/jsonlscan-py && uvx ty check python tests ../../scripts --python .venv
+cd crates/jsonlscan-py && uv sync --group bench && uvx ty check python tests ../../scripts --python .venv
 
 cd crates/jsonlscan-node && npm ci && npm run build:debug && node --test test.mjs
 ```
@@ -55,12 +56,20 @@ cd crates/jsonlscan-node && npm ci && npm run build:debug && node --test test.mj
 - **A line belongs to the chunk its first byte is in.** `source::read_chunk` reads one byte
   before the chunk to know whether a line starts at its first byte, and reads past the chunk
   end to finish its last line. `count_line_starts` must agree (line numbers).
-- **The prefilter only uses literals every JSON writer writes as is** (`plan::literal_safe`:
-  printable ASCII without `"`, `\`, `/`), and only requirements a match implies: no literal
-  from `not`, from numbers, or from an `or` with a branch without one.
+- **The prefilter only uses literals JSON writers put down as is** (`plan::literal_safe`;
+  Go, Gson and PHP escape some ASCII), and only requirements a match implies: no literal from
+  `not`, from numbers, from expressions not read from the line, or from an `or` with a branch
+  without one. One `memmem` pass per literal: Aho-Corasick measured 2x slower on JSON
+  literals (they start with `"`).
+- **A line is valid only if all of it is valid JSON** (`extract` validates while it extracts;
+  `get_many` stopped after the last wanted field and accepted truncated lines).
 - **Problems with files and lines are counted, not raised** (`Stats.invalid`, `Stats.errors`);
   only an invalid query or thread-pool failure is an error.
-- `mmap` stays opt-in: a file truncated while mapped kills the process (SIGBUS).
+- `mmap` stays opt-in (`Mmap::on()` is `unsafe`): a file truncated while mapped kills the
+  process (SIGBUS), and bytes rewritten under a mapping break Rust's aliasing rules. Mappings
+  cover a chunk plus 1 MiB (more only for a longer last line).
+- A chunk checks that a line starts in it before reading past its end (a chunk inside one
+  huge line would otherwise read the rest of that line).
 
 ## Conventions
 

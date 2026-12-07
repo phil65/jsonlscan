@@ -21,18 +21,21 @@ document:
 4. **Small results.** Only the selected values of matching lines, one row per group, or a
    list of files come back.
 
-On 2.8 GB of Claude Code transcripts (1,054 files, 770k lines; 16 CPUs), per file: the number
+On 2.7 GB of Claude Code transcripts (1,051 files, 770k lines; 16 CPUs), per file: the number
 of user and assistant entries, first and last timestamp and four token sums, called from
 Python (`scripts/bench.py`; files in the page cache, the machine busy with other work):
 
 | | time |
 |---|---|
-| Python, `orjson` + byte prefilter, 1 thread | 6.4 s |
+| Python, `orjson` + byte prefilter, 1 thread | 5.7 s |
 | DuckDB `read_json` with explicit columns, 16 threads | 4.7 s (1.3 GB RAM) |
 | Polars `scan_ndjson` | fails on the first invalid line |
-| jsonlscan, 1 thread | 2.2 s |
-| jsonlscan, 8 threads | 0.63 s |
-| jsonlscan, 8 threads, `mmap` | 0.48 s |
+| jsonlscan, 1 thread | 2.1 s |
+| jsonlscan, 8 threads | 0.5–0.6 s |
+| jsonlscan, 8 threads, `mmap` | 0.5–0.6 s |
+
+Every line jsonlscan parses is validated completely; the results are identical to the
+Python reference.
 
 ## Python
 
@@ -226,7 +229,7 @@ written: `[1,2]` and `[1, 2]` are two values.
   writer may still escape any character (`"\u0075ser"`); nobody does that to ASCII letters in
   practice, but for such input pass `prefilter=False`.
 - **`mmap`** maps files instead of reading them, which skips copying from the page cache:
-  faster with many threads. Off by default, because the files must not be truncated or
+  it helps when that copy is the bottleneck (many threads, a busy memory bus). Off by default, because the files must not be truncated or
   rewritten while they are scanned: a mapped read past a file's new end kills the process
   (SIGBUS). Appending is fine, so it suits append-only logs and transcripts. In Rust,
   `Mmap::on()` is `unsafe` for that reason.

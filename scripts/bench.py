@@ -94,8 +94,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Compare jsonlscan with Python + orjson.")
     parser.add_argument("dir", type=Path)
     parser.add_argument("--repeat", type=int, default=3, help="runs per variant (best counts)")
+    parser.add_argument(
+        "--settled",
+        type=float,
+        default=600,
+        help="leave out files modified in the last SECONDS (they change during the runs)",
+    )
     args = parser.parse_args()
-    files = sorted(str(p) for p in args.dir.expanduser().rglob("*.jsonl"))
+    cutoff = time.time() - args.settled
+    files = sorted(
+        str(p) for p in args.dir.expanduser().rglob("*.jsonl") if p.stat().st_mtime < cutoff
+    )
     size = sum(Path(f).stat().st_size for f in files)
     print(f"{len(files)} files, {size / 1e9:.2f} GB, {os.cpu_count()} CPUs\n")
 

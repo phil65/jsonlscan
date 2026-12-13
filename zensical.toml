@@ -9,6 +9,7 @@ copyright = "Copyright &copy; Philipp Temminghoff"
 repo_url = "https://github.com/phil65/jsonlscan"
 repo_name = "phil65/jsonlscan"
 edit_uri = "edit/main/docs/"
+extra_javascript = ["javascripts/table-pipes.js"]
 nav = [
   { "Overview" = "index.md" },
   { "Use it from" = [

@@ -8,6 +8,10 @@ the rest go through one validating parse that keeps only the query's fields (`ex
 are read in chunks on all cores, and results are merged in file order. The README is the user documentation
 (spec format, semantics, benchmarks); keep it in step with behavior changes.
 
+The docs site (`docs/`, `zensical.toml`, published by `docs.yml` to <https://phil65.github.io/jsonlscan/>)
+includes sections of the README (`<!-- --8<-- [start:name] -->` markers): edit the text there.
+Preview with `uvx zensical serve`. Links between README sections use the site's URL.
+
 ## Layout
 
 - `crates/jsonlscan/`: the library. `path` (field paths), `value` (values, comparison, total

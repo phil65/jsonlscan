@@ -16,3 +16,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 crates/jsonlscan-py/uv.lock
+
+# Docs build (zensical)
+/site/
+/.cache/

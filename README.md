@@ -3,6 +3,10 @@
 Parallel filter, projection and aggregation over JSON Lines files, without turning every line
 into a document. A Rust core with Python and Node bindings and a CLI.
 
+Documentation: <https://phil65.github.io/jsonlscan/> · Rust API: <https://docs.rs/jsonlscan>
+
+<!-- --8<-- [start:intro] -->
+
 Questions like "per session file: how many messages, first and last timestamp, token sums" over
 gigabytes of logs or chat transcripts usually mean parsing every line into a dict and walking
 it in Python or JavaScript. That is the slow part, not the disk. jsonlscan never builds a full
@@ -37,7 +41,11 @@ Python (`scripts/bench.py`; files in the page cache, the machine busy with other
 Every line jsonlscan parses is validated completely; the results are identical to the
 Python reference.
 
+<!-- --8<-- [end:intro] -->
+
 ## Python
+
+<!-- --8<-- [start:python] -->
 
 ```bash
 pip install jsonlscan   # CPython 3.14+, abi3 and free-threaded (3.14t) wheels
@@ -91,9 +99,13 @@ query runs; on a free-threaded interpreter the module keeps the GIL off.
 
 Options of every function: `threads` (default: one per CPU), `chunk_size`, `prefilter`
 (default on), `extensions` (default `("jsonl",)`, `None` for every file; files listed directly
-are always read), `recursive`, `mmap` (see [Reading](#reading)).
+are always read), `recursive`, `mmap` (see [Reading](https://phil65.github.io/jsonlscan/reading/)).
+
+<!-- --8<-- [end:python] -->
 
 ## Command line
+
+<!-- --8<-- [start:cli] -->
 
 ```bash
 cargo install jsonlscan-cli   # or download a binary from the releases
@@ -112,7 +124,11 @@ jsonlscan search ~/.claude/projects 9f3c2a1e-0d4b
 Output is JSON Lines by default (`--format json` / `tsv`). `--stats` prints counts and
 unreadable files to stderr.
 
+<!-- --8<-- [end:cli] -->
+
 ## Node.js / Bun
+
+<!-- --8<-- [start:node] -->
 
 ```bash
 npm install @phil65/jsonlscan
@@ -132,7 +148,11 @@ console.log(table.columns, table.rows, table.stats);
 `scan`, `aggregate` and `search` return promises and run on a worker thread (`scanSync`,
 `aggregateSync` and `searchSync` block). Rows are arrays of values, in the order of `columns`.
 
+<!-- --8<-- [end:node] -->
+
 ## Rust
+
+<!-- --8<-- [start:rust] -->
 
 ```rust
 use std::path::PathBuf;
@@ -149,7 +169,11 @@ let table = jsonlscan::aggregate(&[PathBuf::from("sessions")], &query, &Options:
 The query types (de)serialize to the spec below, so a query can also come from JSON:
 `serde_json::from_str::<AggregateQuery>(text)`.
 
+<!-- --8<-- [end:rust] -->
+
 ## The spec
+
+<!-- --8<-- [start:spec] -->
 
 One JSON format for every binding (the Python builders produce it, and accept it as dicts).
 
@@ -211,7 +235,11 @@ Groups come in the order their first line appears; a missing group key value gro
 (as group keys, `distinct` values or in `min`/`max`) are compared by their JSON text as
 written: `[1,2]` and `[1, 2]` are two values.
 
+<!-- --8<-- [end:spec] -->
+
 ## Reading
+
+<!-- --8<-- [start:reading] -->
 
 - **Lines** end with `\n`; a trailing `\r` is dropped, blank lines are skipped (but counted for
   line numbers), a UTF-8 byte order mark at the start of a file is ignored.
@@ -235,6 +263,8 @@ written: `[1,2]` and `[1, 2]` are two values.
   `Mmap::on()` is `unsafe` for that reason.
 - **Chunks** are 256 KiB when reading (small reads stay in the CPU cache) and 8 MiB with
   `mmap`. A file that grows while it is scanned is read up to its size when the scan started.
+
+<!-- --8<-- [end:reading] -->
 
 ## Development
 

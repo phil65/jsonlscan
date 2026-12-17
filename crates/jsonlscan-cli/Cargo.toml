@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-jsonlscan = { version = "0.1.0", path = "../jsonlscan" }
+jsonlscan = { version = "0.1.1", path = "../jsonlscan" }
 serde.workspace = true
 serde_json.workspace = true
 

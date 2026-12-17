@@ -597,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "jsonlscan"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "criterion",
  "indexmap",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "jsonlscan-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "jsonlscan",
@@ -625,7 +625,7 @@ dependencies = [
 
 [[package]]
 name = "jsonlscan-node"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jsonlscan",
  "napi",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "jsonlscan-py"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jsonlscan",
  "pyo3",

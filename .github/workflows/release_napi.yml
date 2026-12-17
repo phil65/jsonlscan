@@ -48,9 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "24"
+      - uses: oven-sh/setup-bun@v2
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -62,16 +60,16 @@ jobs:
 
       - name: Install JS devDependencies
         working-directory: ${{ env.PACKAGE_DIR }}
-        run: npm ci
+        run: bun install --frozen-lockfile
 
       - name: Build native addon
         working-directory: ${{ env.PACKAGE_DIR }}
-        run: npx napi build --platform --release --target ${{ matrix.target }}
+        run: bunx napi build --platform --release --target ${{ matrix.target }}
 
       - name: Test native addon
         if: matrix.test
         working-directory: ${{ env.PACKAGE_DIR }}
-        run: node --test test.mjs
+        run: bun test
 
       - name: Upload native addon
         uses: actions/upload-artifact@v7
@@ -102,6 +100,8 @@ jobs:
         with:
           node-version: "24"
 
+      - uses: oven-sh/setup-bun@v2
+
       - uses: actions/download-artifact@v8
         with:
           pattern: bindings-*
@@ -117,10 +117,10 @@ jobs:
         working-directory: ${{ env.PACKAGE_DIR }}
         run: |
           cp ../../README.md README.md
-          npm ci
-          npx napi create-npm-dirs
-          npx napi artifacts --output-dir artifacts --npm-dir npm
-          node -e '
+          bun install --frozen-lockfile
+          bunx napi create-npm-dirs
+          bunx napi artifacts --output-dir artifacts --npm-dir npm
+          bun -e '
             const fs = require("fs");
             const path = require("path");
             const root = JSON.parse(fs.readFileSync("package.json", "utf8"));

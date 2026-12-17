@@ -93,7 +93,7 @@ jobs:
           uv run pytest -v
 
   node:
-    name: Node (${{ matrix.os }})
+    name: Node / Bun (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -101,14 +101,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "24"
+      - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build and test @phil65/jsonlscan
         working-directory: crates/jsonlscan-node
         run: |
-          npm ci
-          npm run build:debug
-          node --test test.mjs
+          bun install --frozen-lockfile
+          bun run build:debug
+          bun test

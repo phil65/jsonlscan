@@ -272,7 +272,7 @@ written: `[1,2]` and `[1, 2]` are two values.
 cargo test -p jsonlscan -p jsonlscan-cli      # core and CLI; PROPTEST_CASES=5000 for more property cases
 cargo bench -p jsonlscan                       # synthetic benchmark (criterion)
 cd crates/jsonlscan-py && uv sync && uv run pytest
-cd crates/jsonlscan-node && npm ci && npm run build:debug && node --test test.mjs
+cd crates/jsonlscan-node && bun install --frozen-lockfile && bun run build:debug && bun test
 cd crates/jsonlscan-py && uv run --group bench python ../../scripts/bench.py DIR   # vs Python + orjson
 ```
 

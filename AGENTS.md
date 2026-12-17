@@ -48,7 +48,7 @@ UV_PROJECT_ENVIRONMENT=.venv-ft uv sync -p 3.14t && UV_PROJECT_ENVIRONMENT=.venv
 uvx ruff format crates/jsonlscan-py scripts && uvx ruff check crates/jsonlscan-py scripts
 cd crates/jsonlscan-py && uv sync --group bench && uvx ty check python tests ../../scripts --python .venv
 
-cd crates/jsonlscan-node && npm ci && npm run build:debug && node --test test.mjs
+cd crates/jsonlscan-node && bun install --frozen-lockfile && bun run build:debug && bun test
 ```
 
 ## Invariants

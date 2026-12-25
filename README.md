@@ -123,8 +123,8 @@ jsonlscan query logs/ @query.json         # a whole spec from a file
 jsonlscan search ~/.claude/projects 9f3c2a1e-0d4b
 ```
 
-Output is JSON Lines by default (`--format json` / `tsv`). `--stats` prints counts and
-unreadable files to stderr.
+Output is JSON Lines by default (`--format json` / `tsv`; in TSV, tabs and line breaks in
+strings become spaces). `--stats` prints counts and unreadable files to stderr.
 
 <!-- --8<-- [end:cli] -->
 

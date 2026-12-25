@@ -1,7 +1,11 @@
 import json
 import math
+import os
+import signal
 import sys
 import sysconfig
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -232,3 +236,50 @@ def test_free_threaded_build_keeps_the_gil_off() -> None:
     # Importing a module that needs the GIL would have turned it back on.
     assert js.__version__
     assert not sys._is_gil_enabled()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGINT test uses POSIX hardlinks and signals")
+def test_sigint_cancels_running_query(tmp_path: Path) -> None:
+    line = (
+        json.dumps(
+            {
+                "type": "user",
+                "uuid": "x" * 36,
+                "message": {
+                    "content": [{"type": "text", "text": "lorem ipsum " * 20}] * 3,
+                    "usage": {"output_tokens": 12},
+                },
+            }
+        )
+        + "\n"
+    )
+    base = tmp_path / "base.jsonl"
+    base.write_text(line * 4000)
+    links = tmp_path / "links"
+    links.mkdir()
+    for i in range(1000):
+        os.link(base, links / f"{i}.jsonl")
+
+    sent: list[float] = []
+
+    def interrupt() -> None:
+        time.sleep(0.1)
+        sent.append(time.monotonic())
+        signal.raise_signal(signal.SIGINT)
+
+    thread = threading.Thread(target=interrupt)
+    thread.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            js.aggregate(
+                links,
+                {"n": js.count(), "t": js.sum("message.usage.output_tokens")},
+                group_by={"u": "uuid"},
+                threads=1,
+                prefilter=False,
+            )
+    finally:
+        thread.join()
+
+    assert sent
+    assert time.monotonic() - sent[0] < 0.5

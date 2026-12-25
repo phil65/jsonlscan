@@ -6,6 +6,9 @@
 //! build, nothing is serialized at all).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 use jsonlscan::{AggregateQuery, Options, SelectQuery, Stats, Table, Value};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -198,7 +201,71 @@ fn options(
         } else {
             jsonlscan::Mmap::OFF
         },
+        cancel: None,
     }
+}
+
+/// How often the calling thread wakes to run `py.check_signals()` during a long query.
+const SIGNAL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Run `work` on a background thread while periodically polling Python signal handlers.
+/// If a signal raises (e.g. `KeyboardInterrupt` or `signal.alarm`), sets the cancel flag and
+/// waits for the worker to stop (with the interpreter detached) before returning the error.
+fn run_interruptible<T: Send>(
+    py: Python<'_>,
+    mut options: Options,
+    work: impl FnOnce(&Options) -> Result<T, jsonlscan::Error> + Send,
+) -> PyResult<T> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    options.cancel = Some(Arc::clone(&cancel));
+    let done: (Mutex<Option<Result<T, jsonlscan::Error>>>, Condvar) =
+        (Mutex::new(None), Condvar::new());
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            let result = work(&options);
+            let (lock, cvar) = &done;
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard = Some(result);
+            cvar.notify_one();
+        });
+        loop {
+            let finished = py.detach(|| {
+                let (lock, cvar) = &done;
+                let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.is_none() {
+                    let (g, _) = cvar
+                        .wait_timeout(guard, SIGNAL_POLL_INTERVAL)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    guard = g;
+                }
+                guard.take()
+            });
+            if let Some(result) = finished {
+                py.detach(|| {
+                    let _ = handle.join();
+                });
+                return result.map_err(run_error);
+            }
+            if handle.is_finished() {
+                let join_result = py.detach(|| handle.join());
+                if let Err(payload) = join_result {
+                    std::panic::resume_unwind(payload);
+                }
+                let mut guard = done.0.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(result) = guard.take() {
+                    return result.map_err(run_error);
+                }
+                return Err(PyRuntimeError::new_err("query worker exited unexpectedly"));
+            }
+            if let Err(err) = py.check_signals() {
+                cancel.store(true, Ordering::Relaxed);
+                py.detach(|| {
+                    let _ = handle.join();
+                });
+                return Err(err);
+            }
+        }
+    })
 }
 
 /// Run a select query: `spec` is `{"select": {...}, "where": ...}`.
@@ -222,9 +289,7 @@ fn scan(
 ) -> PyResult<Py<PyAny>> {
     let query: SelectQuery = self::spec(spec)?;
     let options = options(threads, chunk_size, prefilter, extensions, recursive, mmap);
-    let table = py
-        .detach(|| jsonlscan::scan(&paths, &query, &options))
-        .map_err(run_error)?;
+    let table = run_interruptible(py, options, |opts| jsonlscan::scan(&paths, &query, opts))?;
     table_to_py(py, table)
 }
 
@@ -249,9 +314,9 @@ fn aggregate(
 ) -> PyResult<Py<PyAny>> {
     let query: AggregateQuery = self::spec(spec)?;
     let options = options(threads, chunk_size, prefilter, extensions, recursive, mmap);
-    let table = py
-        .detach(|| jsonlscan::aggregate(&paths, &query, &options))
-        .map_err(run_error)?;
+    let table = run_interruptible(py, options, |opts| {
+        jsonlscan::aggregate(&paths, &query, opts)
+    })?;
     table_to_py(py, table)
 }
 
@@ -270,9 +335,7 @@ fn search(
     mmap: bool,
 ) -> PyResult<Py<PyAny>> {
     let options = options(threads, chunk_size, true, extensions, recursive, mmap);
-    let matches = py
-        .detach(|| jsonlscan::search(&paths, &needle, &options))
-        .map_err(run_error)?;
+    let matches = run_interruptible(py, options, |opts| jsonlscan::search(&paths, &needle, opts))?;
     let files = PyList::new(py, &matches.files)?;
     let stats = stats_to_py(py, &matches.stats)?;
     Ok(PyTuple::new(py, [files.into_any(), stats.into_any()])?

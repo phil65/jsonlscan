@@ -125,6 +125,7 @@ fn options(options: Option<ScanOptions>) -> Options {
         } else {
             defaults.mmap
         },
+        cancel: None,
     }
 }
 

@@ -107,3 +107,27 @@ test("surrogates, overflow floats, and deep arrays in JSON values", async () => 
   }
   assert.equal(depth, 128);
 });
+
+test("deep and large values don't fail a query", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jsonlscan-large-"));
+  const nested = (levels) => '{"k":['.repeat(levels / 2) + "]}".repeat(levels / 2);
+  const file = path.join(dir, "v.jsonl");
+  const large = Array(1_000_000).fill(0);
+  const values = [nested(130), nested(512), nested(514), '{"k":[1,-2.5,"é",true,null,{}]}', JSON.stringify(large)];
+  fs.writeFileSync(file, values.map((v, n) => `{"n":${n},"v":${v}}`).join("\n"));
+  const table = await scan([file], { select: { n: "n", v: "v" } });
+  assert.deepEqual(table.rows.map((row) => row[0]), [0, 1, 2, 3, 4]);
+  const depth = (v) => {
+    let levels = 0;
+    for (; v !== undefined; levels += 1) v = Array.isArray(v) ? v[0] : v.k;
+    return levels;
+  };
+  assert.equal(depth(table.rows[0][1]), 130);
+  assert.equal(depth(table.rows[1][1]), 512);
+  assert.equal(table.rows[2][1], null);
+  assert.deepEqual(table.rows[3][1], { k: [1, -2.5, "é", true, null, {}] });
+  assert.equal(table.rows[4][1].length, 1_000_000);
+
+  const spec = { aggregate: { all: { op: "distinct", expr: "v" } } };
+  assert.equal(aggregateSync([file], spec).rows[0][0][4].length, 1_000_000);
+});

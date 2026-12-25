@@ -1,8 +1,11 @@
 //! Node.js / Bun bindings: `scan`, `aggregate` and `search`, as promises (run on libuv's thread
 //! pool, the scan itself on rayon's) and as blocking `*Sync` variants.
 
+mod cell;
+
 use std::path::PathBuf;
 
+use cell::Cell;
 use jsonlscan::{AggregateQuery, Options, SelectQuery, Stats, Table};
 use napi::bindgen_prelude::AsyncTask;
 use napi::{Env, Error, Result, Status, Task};
@@ -50,11 +53,11 @@ pub struct ScanStats {
 }
 
 /// Columns and rows; values are JSON values, rows are arrays in column order.
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct ScanTable {
     pub columns: Vec<String>,
     #[napi(ts_type = "unknown[][]")]
-    pub rows: Vec<Vec<serde_json::Value>>,
+    pub rows: Vec<Vec<Cell>>,
     pub stats: ScanStats,
 }
 
@@ -94,8 +97,8 @@ fn table(table: Table) -> ScanTable {
         columns: table.columns,
         rows: table
             .rows
-            .iter()
-            .map(|row| row.iter().map(jsonlscan::Value::to_json).collect())
+            .into_iter()
+            .map(|row| row.into_iter().map(Cell).collect())
             .collect(),
         stats: stats(table.stats),
     }

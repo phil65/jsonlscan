@@ -303,7 +303,8 @@ impl Prefilter {
 
 /// Text every JSON writer puts down byte for byte: ASCII letters, digits, space and the
 /// punctuation no common writer escapes. Left out: `"` and `\` (always escaped), `/` (PHP),
-/// `<`, `>`, `&` (Go, Rails, Gson), `=` and `'` (Gson); non-ASCII (Python's `ensure_ascii`).
+/// `<`, `>`, `&` (Go, Rails, Gson), `=` and `'` (Gson), `+` and `` ` `` (.NET); non-ASCII
+/// (Python's `ensure_ascii`).
 fn literal_safe(text: &str) -> bool {
     !text.is_empty()
         && text.bytes().all(|b| {
@@ -317,7 +318,6 @@ fn literal_safe(text: &str) -> bool {
                         | b'('
                         | b')'
                         | b'*'
-                        | b'+'
                         | b','
                         | b'-'
                         | b'.'
@@ -329,7 +329,6 @@ fn literal_safe(text: &str) -> bool {
                         | b']'
                         | b'^'
                         | b'_'
-                        | b'`'
                         | b'{'
                         | b'|'
                         | b'}'
@@ -498,8 +497,8 @@ mod tests {
         assert_eq!(lits(&p), [vec!["\"a\""]]);
         let p = Expr::field("a").eq("x/y");
         assert_eq!(lits(&p), [vec!["\"a\""]]);
-        // Go and Gson escape these.
-        for text in ["a<b", "a&b", "a=b", "it's"] {
+        // Go, Gson and .NET escape these.
+        for text in ["a<b", "a&b", "a=b", "it's", "a+b", "`x`"] {
             assert_eq!(lits(&Expr::field("a").eq(text)), [vec!["\"a\""]], "{text}");
         }
         // Not from the line: no literal.

@@ -252,10 +252,10 @@ written: `[1,2]` and `[1, 2]` are two values.
 - **Files** are read in their listed order; directories are walked recursively in name order,
   symlinked directories are not followed.
 - **The prefilter** only uses text that JSON writers put down as is: ASCII letters, digits,
-  space and `` !#$%()*+,-.:;?@[]^_`{|}~ ``. Not `"` and `\` (always escaped), `/` (PHP), `<`,
-  `>`, `&` (Go, Rails, Gson), `=` and `'` (Gson), or non-ASCII (Python's `ensure_ascii`). A
-  writer may still escape any character (`"\u0075ser"`); nobody does that to ASCII letters in
-  practice, but for such input pass `prefilter=False`.
+  space and `!#$%()*,-.:;?@[]^_{|}~`. Not `"` and `\` (always escaped), `/` (PHP), `<`, `>`,
+  `&` (Go, Rails, Gson), `=` and `'` (Gson), `+` and `` ` `` (.NET), or non-ASCII (Python's
+  `ensure_ascii`). A writer may still escape any character (`"\u0075ser"`); nobody does that to
+  ASCII letters in practice, but for such input pass `prefilter=False`.
 - **`mmap`** maps files instead of reading them, which skips copying from the page cache:
   it helps when that copy is the bottleneck (many threads, a busy memory bus). Off by default, because the files must not be truncated or
   rewritten while they are scanned: a mapped read past a file's new end kills the process

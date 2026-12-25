@@ -102,7 +102,8 @@ fn in_pool<T: Send>(threads: Option<usize>, body: impl FnOnce() -> T + Send) -> 
             if owner == pid {
                 return Ok(body());
             }
-            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+            // rayon's default, as for the global pool (`RAYON_NUM_THREADS`, or one per CPU)
+            0
         }
     };
     Ok(rayon::ThreadPoolBuilder::new()

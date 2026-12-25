@@ -99,7 +99,14 @@ class Expr:
         return self._cmp("gte", value)
 
     def is_in(self, values: Iterable[Scalar]) -> Predicate:
-        """Equal to one of ``values``."""
+        """Equal to one of ``values``.
+
+        Raises:
+            TypeError: ``values`` is a string.
+        """
+        if isinstance(values, str):
+            msg = f"is_in needs several values, not a string (use [{values!r}])"
+            raise TypeError(msg)
         return Predicate({"op": "in", "expr": self._spec, "values": list(values)})
 
     def exists(self) -> Predicate:

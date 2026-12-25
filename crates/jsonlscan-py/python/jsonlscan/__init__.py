@@ -178,10 +178,12 @@ def _paths(paths: PathLike | Iterable[PathLike]) -> list[str]:
 def _options(
     threads: int | None,
     chunk_size: int | None,
-    extensions: Sequence[str] | None,
+    extensions: str | Sequence[str] | None,
     recursive: bool,
     mmap: bool,
 ) -> dict[str, Any]:
+    if isinstance(extensions, str):
+        extensions = [extensions]
     return {
         "threads": threads,
         "chunk_size": chunk_size,
@@ -202,7 +204,7 @@ def scan(
     threads: int | None = None,
     chunk_size: int | None = None,
     prefilter: bool = True,
-    extensions: Sequence[str] | None = ("jsonl",),
+    extensions: str | Sequence[str] | None = ("jsonl",),
     recursive: bool = True,
     mmap: bool = False,
 ) -> Table:
@@ -215,7 +217,8 @@ def scan(
         threads: Worker threads (default: one per CPU).
         chunk_size: Bytes per chunk (default: 256 KiB, 8 MiB with ``mmap``).
         prefilter: Skip lines that can't match without parsing them.
-        extensions: File extensions taken from directories; ``None`` for every file.
+        extensions: File extensions taken from directories (one or several); ``None`` for
+            every file.
         recursive: Search subdirectories.
         mmap: Map files instead of reading them: faster, but only for files nobody truncates
             or rewrites while they are scanned (appending is fine); a mapped read past a file's
@@ -248,7 +251,7 @@ def aggregate(
     threads: int | None = None,
     chunk_size: int | None = None,
     prefilter: bool = True,
-    extensions: Sequence[str] | None = ("jsonl",),
+    extensions: str | Sequence[str] | None = ("jsonl",),
     recursive: bool = True,
     mmap: bool = False,
 ) -> Table:
@@ -263,7 +266,8 @@ def aggregate(
         threads: Worker threads (default: one per CPU).
         chunk_size: Bytes per chunk (default: 256 KiB, 8 MiB with ``mmap``).
         prefilter: Skip lines that can't match without parsing them.
-        extensions: File extensions taken from directories; ``None`` for every file.
+        extensions: File extensions taken from directories (one or several); ``None`` for
+            every file.
         recursive: Search subdirectories.
         mmap: Map files instead of reading them (see :func:`scan`).
 
@@ -297,7 +301,7 @@ def query(
     threads: int | None = None,
     chunk_size: int | None = None,
     prefilter: bool = True,
-    extensions: Sequence[str] | None = ("jsonl",),
+    extensions: str | Sequence[str] | None = ("jsonl",),
     recursive: bool = True,
     mmap: bool = False,
 ) -> Table:
@@ -318,7 +322,7 @@ def search(
     *,
     threads: int | None = None,
     chunk_size: int | None = None,
-    extensions: Sequence[str] | None = ("jsonl",),
+    extensions: str | Sequence[str] | None = ("jsonl",),
     recursive: bool = True,
     mmap: bool = False,
 ) -> Matches:

@@ -162,7 +162,8 @@ def test_extensions_and_single_files(sessions: Path) -> None:
 def test_one_extension(sessions: Path, extensions: str | list[str]) -> None:
     (found,) = js.search(sessions, "{", extensions=extensions).files
     assert Path(found).name == "notes.txt"
-    assert js.search(sessions, "{", extensions="*").stats.files == 3
+    for every_file in ("*", ""):
+        assert js.search(sessions, "{", extensions=every_file).stats.files == 3
 
 
 def test_is_in_needs_several_values() -> None:

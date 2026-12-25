@@ -183,7 +183,8 @@ def _options(
     mmap: bool,
 ) -> dict[str, Any]:
     if isinstance(extensions, str):
-        extensions = [extensions]
+        # An empty one stays an empty list: every file.
+        extensions = [extensions] if extensions else []
     return {
         "threads": threads,
         "chunk_size": chunk_size,

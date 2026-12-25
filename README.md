@@ -93,6 +93,8 @@ prompts = js.scan(
 hits = js.search("~/.claude/projects", "9f3c2a1e-0d4b")
 ```
 
+Predicates are combined with `&`, `|` and `~`; `and`, `or` and `not` raise a `TypeError`.
+
 `scan` and `aggregate` return a `Table` (`columns`, `rows` as tuples, `dicts()`, `column(name)`,
 `stats`); `search` returns `Matches` (`files`, `stats`). The interpreter is released while a
 query runs; on a free-threaded interpreter the module keeps the GIL off.

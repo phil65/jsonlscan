@@ -176,6 +176,19 @@ def test_is_in_needs_several_values() -> None:
         js.field("type").is_in("user")
 
 
+def test_predicates_and_expressions_have_no_truth_value() -> None:
+    a, b = js.field("a"), js.field("b")
+    for combine in (
+        lambda: a.eq(1) and b.eq(2),
+        lambda: a.eq(1) or b.eq(2),
+        lambda: not a.eq(1),
+    ):
+        with pytest.raises(TypeError, match=r"use &, \| and ~"):
+            combine()
+    with pytest.raises(TypeError, match="has no truth value"):
+        (a and b).eq(1)
+
+
 def test_raw_spec_dicts_work_too(sessions: Path) -> None:
     table = js.query(
         sessions,

@@ -153,8 +153,9 @@ impl PathTree {
 
     /// The values of the paths in `line`, by slot. `None` when the line isn't valid JSON.
     pub(crate) fn extract<'a>(&self, line: &'a [u8]) -> Option<Vec<Option<LazyValue<'a>>>> {
+        let line_str = std::str::from_utf8(line).ok()?;
         let mut out: Vec<Option<LazyValue<'a>>> = (0..self.len).map(|_| None).collect();
-        let mut de = sonic_rs::Deserializer::from_slice(line);
+        let mut de = sonic_rs::Deserializer::from_str(line_str).utf8_lossy();
         let seed = NodeSeed {
             node: &self.root,
             out: &mut out,
@@ -165,13 +166,21 @@ impl PathTree {
         Some(out)
     }
 
-    /// The values of the paths in `text`, into `out` at `slots` (missing when `text` isn't
-    /// valid JSON, which can't happen for a value of a valid line).
-    fn extract_into<'a>(&self, text: &'a [u8], slots: &[usize], out: &mut [Option<LazyValue<'a>>]) {
-        let values = self.extract(text);
+    /// The values of the paths in `text`, into `out` at `slots`. Returns `false` when `text`
+    /// isn't valid JSON.
+    fn extract_into<'a>(
+        &self,
+        text: &'a [u8],
+        slots: &[usize],
+        out: &mut [Option<LazyValue<'a>>],
+    ) -> bool {
+        let Some(values) = self.extract(text) else {
+            return false;
+        };
         for (i, slot) in slots.iter().enumerate() {
-            out[*slot] = values.as_ref().and_then(|v| v[i].clone());
+            out[*slot] = values[i].clone();
         }
+        true
     }
 }
 
@@ -201,7 +210,11 @@ impl<'de: 'a, 'a> DeserializeSeed<'de> for NodeSeed<'_, '_, 'a> {
                 .checked_sub(self.line.as_ptr() as usize)
                 .and_then(|start| self.line.get(start..start.checked_add(raw.len())?));
             match text {
-                Some(text) => tree.extract_into(text, slots, self.out),
+                Some(text) => {
+                    if !tree.extract_into(text, slots, self.out) {
+                        return Err(de::Error::custom("invalid nested JSON"));
+                    }
+                }
                 None => slots.iter().for_each(|slot| self.out[*slot] = None),
             }
         }

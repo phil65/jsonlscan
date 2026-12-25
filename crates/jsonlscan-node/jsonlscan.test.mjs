@@ -84,3 +84,26 @@ test("missing files are reported, not thrown", async () => {
   assert.equal(table.stats.errors.length, 1);
   assert.match(table.stats.errors[0].path, /gone\.jsonl$/);
 });
+
+test("surrogates, overflow floats, and deep arrays in JSON values", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jsonlscan-json-"));
+  const deep128 = "[".repeat(128) + "]".repeat(128);
+  const file = path.join(dir, "v.jsonl");
+  fs.writeFileSync(
+    file,
+    '{"text":"cut \\ud83d","m":{"content":"cut \\ud83d"}}\n' +
+      '{"text":"ok","m":[1e400]}\n' +
+      `{"text":"deep","m":${deep128}}\n`,
+  );
+  const table = await scan([file], { select: { text: "text", m: "m" } });
+  assert.equal(table.stats.invalid, 0);
+  assert.deepEqual(table.rows[0], ["cut \ufffd", { content: "cut \ufffd" }]);
+  assert.deepEqual(table.rows[1], ["ok", [null]]);
+  let cur = table.rows[2][1];
+  let depth = 0;
+  while (Array.isArray(cur)) {
+    depth += 1;
+    cur = cur[0];
+  }
+  assert.equal(depth, 128);
+});

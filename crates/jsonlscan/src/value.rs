@@ -2,10 +2,15 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
 
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sonic_rs::{JsonType, JsonValueTrait, LazyValue};
+
+use crate::error::SpecError;
 
 /// A value in a result: a JSON scalar, or an array or object kept as its JSON text.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,8 +47,8 @@ impl Value {
             Self::Float(f) => serde_json::Number::from_f64(*f)
                 .map_or(serde_json::Value::Null, serde_json::Value::Number),
             Self::String(s) => serde_json::Value::String(s.clone()),
-            // The text came out of a validated line: it parses.
-            Self::Json(text) => serde_json::from_str(text).unwrap_or(serde_json::Value::Null),
+            Self::Json(text) => deserialize_json_text(text, PhantomData::<serde_json::Value>)
+                .unwrap_or(serde_json::Value::Null),
             Self::List(items) => {
                 serde_json::Value::Array(items.iter().map(Self::to_json).collect())
             }
@@ -169,15 +174,340 @@ pub(crate) fn parse_number(raw: &str) -> Option<ValRef<'static>> {
     raw.parse::<f64>().ok().map(ValRef::Float)
 }
 
+/// Unescape a JSON string literal (with quotes), replacing lone UTF-16 surrogates with U+FFFD.
+fn unescape_raw_string(raw: &str) -> Option<String> {
+    let mut de = sonic_rs::Deserializer::from_str(raw).utf8_lossy();
+    let s = String::deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    Some(s)
+}
+
+fn unescape_string<'a>(lazy: &'a LazyValue<'_>) -> Option<Cow<'a, str>> {
+    if let Some(s) = lazy.as_str() {
+        return Some(Cow::Borrowed(s));
+    }
+    // Fast path rejects lone UTF-16 surrogate escapes (e.g. `"\ud83d"`): decode them lossily.
+    unescape_raw_string(lazy.as_raw_str()).map(Cow::Owned)
+}
+
+/// Maximum nesting depth when parsing an array or object from [`Value::Json`].
+const MAX_JSON_DEPTH: usize = 512;
+
+#[derive(Debug)]
+struct JsonError(String);
+
+impl fmt::Display for JsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JsonError {}
+
+impl de::Error for JsonError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        Self(msg.to_string())
+    }
+}
+
+/// A serde deserializer for JSON text already kept in [`Value::Json`]: handles lone UTF-16
+/// surrogates (as U+FFFD), exact numbers (including out-of-range floats as infinity), and
+/// nesting up to [`MAX_JSON_DEPTH`].
+struct JsonDeserializer<'de> {
+    text: &'de str,
+    bytes: &'de [u8],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'de> JsonDeserializer<'de> {
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_string(&mut self) -> Result<Cow<'de, str>, JsonError> {
+        if self.peek() != Some(b'"') {
+            return Err(JsonError("expected '\"'".to_owned()));
+        }
+        let quote_start = self.pos;
+        self.pos += 1;
+        let content_start = self.pos;
+        let mut has_escape = false;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            match b {
+                b'"' => {
+                    let content_end = self.pos;
+                    self.pos += 1;
+                    return if has_escape {
+                        unescape_raw_string(&self.text[quote_start..self.pos])
+                            .map(Cow::Owned)
+                            .ok_or_else(|| JsonError("invalid string escape".to_owned()))
+                    } else {
+                        Ok(Cow::Borrowed(&self.text[content_start..content_end]))
+                    };
+                }
+                b'\\' => {
+                    has_escape = true;
+                    self.pos += 1;
+                    if self.pos >= self.bytes.len() {
+                        return Err(JsonError("unterminated escape".to_owned()));
+                    }
+                    self.pos += 1;
+                }
+                0..=0x1f => return Err(JsonError("control character in string".to_owned())),
+                _ => self.pos += 1,
+            }
+        }
+        Err(JsonError("unterminated string".to_owned()))
+    }
+
+    fn parse_number(&mut self) -> Result<ValRef<'static>, JsonError> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(JsonError("leading zero in number".to_owned()));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(JsonError("invalid number".to_owned())),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(JsonError("missing fraction digits".to_owned()));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(JsonError("missing exponent digits".to_owned()));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        parse_number(&self.text[start..self.pos])
+            .ok_or_else(|| JsonError("invalid number".to_owned()))
+    }
+}
+
+struct JsonSeq<'a, 'de> {
+    de: &'a mut JsonDeserializer<'de>,
+    first: bool,
+}
+
+impl<'de> SeqAccess<'de> for JsonSeq<'_, 'de> {
+    type Error = JsonError;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, JsonError> {
+        self.de.skip_ws();
+        if self.first {
+            if self.de.peek() == Some(b']') {
+                self.de.pos += 1;
+                return Ok(None);
+            }
+            self.first = false;
+        } else {
+            match self.de.peek() {
+                Some(b']') => {
+                    self.de.pos += 1;
+                    return Ok(None);
+                }
+                Some(b',') => self.de.pos += 1,
+                _ => return Err(JsonError("expected ',' or ']'".to_owned())),
+            }
+        }
+        seed.deserialize(&mut *self.de).map(Some)
+    }
+}
+
+struct JsonMap<'a, 'de> {
+    de: &'a mut JsonDeserializer<'de>,
+    first: bool,
+}
+
+impl<'de> MapAccess<'de> for JsonMap<'_, 'de> {
+    type Error = JsonError;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, JsonError> {
+        self.de.skip_ws();
+        if self.first {
+            if self.de.peek() == Some(b'}') {
+                self.de.pos += 1;
+                return Ok(None);
+            }
+            self.first = false;
+        } else {
+            match self.de.peek() {
+                Some(b'}') => {
+                    self.de.pos += 1;
+                    return Ok(None);
+                }
+                Some(b',') => {
+                    self.de.pos += 1;
+                    self.de.skip_ws();
+                }
+                _ => return Err(JsonError("expected ',' or '}'".to_owned())),
+            }
+        }
+        if self.de.peek() != Some(b'"') {
+            return Err(JsonError("expected object key".to_owned()));
+        }
+        seed.deserialize(&mut *self.de).map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, JsonError> {
+        self.de.skip_ws();
+        if self.de.peek() != Some(b':') {
+            return Err(JsonError("expected ':'".to_owned()));
+        }
+        self.de.pos += 1;
+        seed.deserialize(&mut *self.de)
+    }
+}
+
+impl<'de> Deserializer<'de> for &mut JsonDeserializer<'de> {
+    type Error = JsonError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, JsonError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'n') => {
+                if self.bytes[self.pos..].starts_with(b"null") {
+                    self.pos += 4;
+                    visitor.visit_unit()
+                } else {
+                    Err(JsonError("invalid literal".to_owned()))
+                }
+            }
+            Some(b't') => {
+                if self.bytes[self.pos..].starts_with(b"true") {
+                    self.pos += 4;
+                    visitor.visit_bool(true)
+                } else {
+                    Err(JsonError("invalid literal".to_owned()))
+                }
+            }
+            Some(b'f') => {
+                if self.bytes[self.pos..].starts_with(b"false") {
+                    self.pos += 5;
+                    visitor.visit_bool(false)
+                } else {
+                    Err(JsonError("invalid literal".to_owned()))
+                }
+            }
+            Some(b'"') => match self.parse_string()? {
+                Cow::Borrowed(s) => visitor.visit_borrowed_str(s),
+                Cow::Owned(s) => visitor.visit_string(s),
+            },
+            Some(b'-' | b'0'..=b'9') => match self.parse_number()? {
+                ValRef::Int(i) => visitor.visit_i64(i),
+                ValRef::UInt(u) => visitor.visit_u64(u),
+                ValRef::Float(f) => visitor.visit_f64(f),
+                _ => unreachable!("parse_number returns a number"),
+            },
+            Some(b'[') => {
+                if self.depth >= MAX_JSON_DEPTH {
+                    return Err(JsonError("JSON nesting limit exceeded".to_owned()));
+                }
+                self.pos += 1;
+                self.depth += 1;
+                let result = visitor.visit_seq(JsonSeq {
+                    de: self,
+                    first: true,
+                });
+                self.depth -= 1;
+                result
+            }
+            Some(b'{') => {
+                if self.depth >= MAX_JSON_DEPTH {
+                    return Err(JsonError("JSON nesting limit exceeded".to_owned()));
+                }
+                self.pos += 1;
+                self.depth += 1;
+                let result = visitor.visit_map(JsonMap {
+                    de: self,
+                    first: true,
+                });
+                self.depth -= 1;
+                result
+            }
+            _ => Err(JsonError("unexpected token".to_owned())),
+        }
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+/// Deserialize JSON text (from [`Value::Json`]) with lossy UTF-16 surrogates, exact numbers
+/// (including out-of-range floats as infinity) and a nesting limit of 512.
+///
+/// # Errors
+/// When the text is not valid JSON or exceeds the nesting limit.
+#[doc(hidden)]
+pub fn deserialize_json_text<'de, S: DeserializeSeed<'de>>(
+    text: &'de str,
+    seed: S,
+) -> Result<S::Value, SpecError> {
+    let mut de = JsonDeserializer {
+        text,
+        bytes: text.as_bytes(),
+        pos: 0,
+        depth: 0,
+    };
+    let value = seed.deserialize(&mut de).map_err(|e| SpecError::new(e.0))?;
+    de.skip_ws();
+    if de.pos != de.bytes.len() {
+        return Err(SpecError::new("trailing characters in JSON value"));
+    }
+    Ok(value)
+}
+
 impl<'a> ValRef<'a> {
-    /// The value a lazily parsed field holds. `None` for text sonic-rs accepted but that isn't
-    /// a value we can read (a number out of `f64` range parses to infinity, which is kept).
+    /// The value a lazily parsed field holds. `None` for text sonic-rs accepted while skipping
+    /// that isn't a valid value (e.g. a malformed `\u` escape).
     pub(crate) fn from_lazy(lazy: &'a LazyValue<'_>) -> Option<Self> {
         Some(match lazy.get_type() {
             JsonType::Null => Self::Null,
             JsonType::Boolean => Self::Bool(lazy.as_bool()?),
             JsonType::Number => parse_number(lazy.as_raw_str())?,
-            JsonType::String => Self::Str(Cow::Borrowed(lazy.as_str()?)),
+            JsonType::String => Self::Str(unescape_string(lazy)?),
             JsonType::Array | JsonType::Object => Self::Json(lazy.as_raw_str()),
         })
     }

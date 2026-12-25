@@ -38,4 +38,6 @@ pub use exec::{Matches, Stats, Table, aggregate, scan, search};
 pub use path::{FieldPath, Segment};
 pub use query::{AggOp, Aggregate, AggregateQuery, Expr, Predicate, SelectQuery};
 pub use source::{Mmap, Options};
+#[doc(hidden)]
+pub use value::deserialize_json_text;
 pub use value::{Value, ValueType};

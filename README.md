@@ -246,7 +246,9 @@ written: `[1,2]` and `[1, 2]` are two values.
 - **Invalid lines** don't fail a query: they are counted in `stats.invalid` and left out. A
   line is valid when all of it is valid JSON (a line cut off by a crash isn't, even if the
   fields a query reads are complete). A line is only parsed when the query reads fields and
-  it passes the prefilter, so a query reading no fields doesn't notice invalid lines.
+  it passes the prefilter, so a query reading no fields doesn't notice invalid lines. Lone
+  UTF-16 surrogate escapes (such as `"\ud83d"`) in strings and keys are replaced with U+FFFD,
+  and arrays or objects nested deeper than 512 levels become `null`.
 - **Unreadable files** are listed in `stats.errors`, also not fatal, as are paths that aren't
   regular files (pipes, devices: they can't be split into chunks).
 - **Files** are read in their listed order; directories are walked recursively in name order,

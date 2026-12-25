@@ -110,7 +110,7 @@ impl LinePlan {
         mut on_match: impl FnMut(&LineCtx<'_>),
     ) {
         stats.bytes += chunk.owned_len();
-        for (line_no, (offset, mut line)) in (first_line_no + 1..).zip(chunk.lines()) {
+        'lines: for (line_no, (offset, mut line)) in (first_line_no + 1..).zip(chunk.lines()) {
             if line_no & 1023 == 0 && cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 return;
             }
@@ -137,10 +137,20 @@ impl LinePlan {
                     continue;
                 };
                 lazies = extracted;
-                lazies
-                    .iter()
-                    .map(|lazy| lazy.as_ref().and_then(ValRef::from_lazy))
-                    .collect()
+                let mut slots = Vec::with_capacity(lazies.len());
+                for lazy in &lazies {
+                    match lazy {
+                        Some(lv) => {
+                            let Some(val) = ValRef::from_lazy(lv) else {
+                                stats.invalid += 1;
+                                continue 'lines;
+                            };
+                            slots.push(Some(val));
+                        }
+                        None => slots.push(None),
+                    }
+                }
+                slots
             };
             let ctx = LineCtx {
                 line,

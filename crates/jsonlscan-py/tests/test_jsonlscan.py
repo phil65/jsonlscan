@@ -326,3 +326,40 @@ def test_sigint_cancels_running_query(tmp_path: Path) -> None:
 
     assert sent
     assert time.monotonic() - sent[0] < 0.5
+
+
+def test_lone_surrogate_escapes(tmp_path: Path) -> None:
+    path = tmp_path / "surrogate.jsonl"
+    path.write_text('{"type":"user","text":"cut \\ud83d"}\n{"k\\ud83d":1,"type":"key"}\n')
+    t = js.field("text")
+    table = js.scan(path, {"type": "type", "text": t, "k": "k\ufffd"})
+    assert table.stats.invalid == 0
+    assert table.rows == [("user", "cut \ufffd", None), ("key", None, 1)]
+    assert len(js.scan(path, {"t": "type"}, where=t.exists())) == 1
+    assert len(js.scan(path, {"t": "type"}, where=t.is_type("string"))) == 1
+    assert len(js.scan(path, {"t": "type"}, where=t.starts_with("cut"))) == 1
+    assert js.aggregate(path, {"n": js.count("text")}).rows == [(1,)]
+
+
+def test_json_values_with_surrogates_overflow_and_deep_nesting(tmp_path: Path) -> None:
+    deep_128 = "[" * 128 + "]" * 128
+    deep_600 = "[" * 600 + "]" * 600
+    path = tmp_path / "values.jsonl"
+    path.write_text(
+        '{"m":{"content":"cut \\ud83d"}}\n'
+        '{"m":[1e400]}\n'
+        f'{{"m":{deep_128}}}\n'
+        f'{{"m":{deep_600}}}\n'
+        '{"m":[1]}\n'
+    )
+    rows = js.scan(path, {"m": "m"}).column("m")
+    assert rows[0] == {"content": "cut \ufffd"}
+    assert rows[1] == [math.inf]
+    cur = rows[2]
+    depth = 0
+    while isinstance(cur, list):
+        depth += 1
+        cur = cur[0] if cur else None
+    assert depth == 128
+    assert rows[3] is None
+    assert rows[4] == [1]

@@ -5,6 +5,8 @@
 //! the interpreter detached, so other Python threads keep running (and, on a free-threaded
 //! build, nothing is serialized at all).
 
+use std::borrow::Cow;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -14,6 +16,7 @@ use jsonlscan::{AggregateQuery, Options, SelectQuery, Stats, Table, Value};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 
 /// How deep dicts and lists can be nested in a spec: everything that reads it is recursive, and
 /// overflowing the stack ends the process.
@@ -90,36 +93,106 @@ fn to_json(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<serde_json::Value> 
     )))
 }
 
-fn json_to_py<'py>(py: Python<'py>, value: &serde_json::Value) -> PyResult<Bound<'py, PyAny>> {
-    Ok(match value {
-        serde_json::Value::Null => py.None().into_bound(py),
-        serde_json::Value::Bool(b) => PyBool::new(py, *b).to_owned().into_any(),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i.into_pyobject(py)?.into_any()
-            } else if let Some(u) = n.as_u64() {
-                u.into_pyobject(py)?.into_any()
-            } else {
-                n.as_f64().unwrap_or(f64::NAN).into_pyobject(py)?.into_any()
+/// An object key borrowed when unescaped.
+struct Key<'de>(Cow<'de, str>);
+
+impl<'de> serde::Deserialize<'de> for Key<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl<'de> Visitor<'de> for KeyVisitor {
+            type Value = Key<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string key")
+            }
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Key<'de>, E> {
+                Ok(Key(Cow::Borrowed(v)))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Key<'de>, E> {
+                Ok(Key(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Key<'de>, E> {
+                Ok(Key(Cow::Owned(v)))
             }
         }
-        serde_json::Value::String(s) => PyString::new(py, s).into_any(),
-        serde_json::Value::Array(items) => PyList::new(
-            py,
-            items
-                .iter()
-                .map(|v| json_to_py(py, v))
-                .collect::<PyResult<Vec<_>>>()?,
-        )?
-        .into_any(),
-        serde_json::Value::Object(map) => {
-            let dict = PyDict::new(py);
-            for (k, v) in map {
-                dict.set_item(k, json_to_py(py, v)?)?;
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+struct PyJsonSeed<'py, 'e> {
+    py: Python<'py>,
+    err: &'e mut Option<PyErr>,
+}
+
+impl<'de, 'py> DeserializeSeed<'de> for PyJsonSeed<'py, '_> {
+    type Value = Bound<'py, PyAny>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de, 'py> Visitor<'de> for PyJsonSeed<'py, '_> {
+    type Value = Bound<'py, PyAny>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(self.py.None().into_bound(self.py))
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(PyBool::new(self.py, v).to_owned().into_any())
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        let Ok(obj) = v.into_pyobject(self.py);
+        Ok(obj.into_any())
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        let Ok(obj) = v.into_pyobject(self.py);
+        Ok(obj.into_any())
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        let Ok(obj) = v.into_pyobject(self.py);
+        Ok(obj.into_any())
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(PyString::new(self.py, v).into_any())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let list = PyList::empty(self.py);
+        while let Some(item) = seq.next_element_seed(PyJsonSeed {
+            py: self.py,
+            err: &mut *self.err,
+        })? {
+            if let Err(e) = list.append(item) {
+                *self.err = Some(e);
+                return Err(de::Error::custom("python error"));
             }
-            dict.into_any()
         }
-    })
+        Ok(list.into_any())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let dict = PyDict::new(self.py);
+        while let Some(Key(key)) = map.next_key::<Key<'de>>()? {
+            let value = map.next_value_seed(PyJsonSeed {
+                py: self.py,
+                err: &mut *self.err,
+            })?;
+            if let Err(e) = dict.set_item(key.as_ref(), value) {
+                *self.err = Some(e);
+                return Err(de::Error::custom("python error"));
+            }
+        }
+        Ok(dict.into_any())
+    }
 }
 
 fn value_to_py<'py>(py: Python<'py>, value: Value) -> PyResult<Bound<'py, PyAny>> {
@@ -131,10 +204,22 @@ fn value_to_py<'py>(py: Python<'py>, value: Value) -> PyResult<Bound<'py, PyAny>
         Value::Float(f) => f.into_pyobject(py)?.into_any(),
         Value::String(s) => PyString::new(py, &s).into_any(),
         Value::Json(text) => {
-            let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-                PyRuntimeError::new_err(format!("unexpected invalid JSON in a result: {e}"))
-            })?;
-            json_to_py(py, &parsed)?
+            let mut py_err = None;
+            match jsonlscan::deserialize_json_text(
+                &text,
+                PyJsonSeed {
+                    py,
+                    err: &mut py_err,
+                },
+            ) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    if let Some(err) = py_err {
+                        return Err(err);
+                    }
+                    py.None().into_bound(py)
+                }
+            }
         }
         Value::List(items) => PyList::new(
             py,

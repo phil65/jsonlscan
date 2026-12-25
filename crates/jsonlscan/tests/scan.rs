@@ -721,3 +721,111 @@ fn cancelled_queries_return_cancelled_error() {
         Err(jsonlscan::Error::Cancelled)
     ));
 }
+
+#[test]
+fn lone_surrogates_in_strings_and_keys_become_replacement_char() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write(
+        dir.path(),
+        "s.jsonl",
+        "{\"type\":\"user\",\"text\":\"cut \\ud83d\"}\n{\"k\\ud83d\":1,\"type\":\"key\"}\n",
+    );
+    let table = jsonlscan::scan(
+        std::slice::from_ref(&file),
+        &select(
+            None,
+            &[
+                ("type", Expr::field("type")),
+                ("text", Expr::field("text")),
+                ("k", Expr::field("k\u{FFFD}")),
+            ],
+        ),
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(table.stats.invalid, 0);
+    assert_eq!(
+        table.rows,
+        [
+            vec!["user".into(), "cut \u{FFFD}".into(), Value::Null],
+            vec!["key".into(), Value::Null, Value::Int(1)],
+        ]
+    );
+    for pred in [
+        Expr::field("text").exists(),
+        Expr::field("text").is_type(ValueType::String),
+        Expr::field("text").starts_with("cut"),
+    ] {
+        let matched = jsonlscan::scan(
+            std::slice::from_ref(&file),
+            &select(Some(pred), &[("type", Expr::field("type"))]),
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(matched.rows.len(), 1);
+    }
+    let mut agg = AggregateQuery::default();
+    agg.aggregate
+        .insert("n".into(), Aggregate::of(AggOp::Count, Expr::field("text")));
+    let counted = jsonlscan::aggregate(&[file], &agg, &Options::default()).unwrap();
+    assert_eq!(counted.rows, [vec![Value::Int(1)]]);
+}
+
+#[test]
+fn arrays_and_objects_with_surrogates_overflow_numbers_and_deep_nesting() {
+    let dir = tempfile::tempdir().unwrap();
+    let deep_128 = format!("{}{}", "[".repeat(128), "]".repeat(128));
+    let deep_600 = format!("{}{}", "[".repeat(600), "]".repeat(600));
+    let file = write(
+        dir.path(),
+        "v.jsonl",
+        &format!(
+            "{{\"m\":{{\"content\":\"cut \\ud83d\"}}}}\n{{\"m\":[1e400]}}\n{{\"m\":{deep_128}}}\n{{\"m\":{deep_600}}}\n{{\"m\":[1]}}\n"
+        ),
+    );
+    let table = jsonlscan::scan(
+        &[file],
+        &select(None, &[("m", Expr::field("m"))]),
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(table.stats.invalid, 0);
+    assert_eq!(table.rows.len(), 5);
+    assert_eq!(
+        table.rows[0][0].to_json(),
+        serde_json::json!({"content": "cut \u{FFFD}"})
+    );
+    assert_eq!(table.rows[1][0].to_json(), serde_json::json!([null]));
+    let mut cur = &table.rows[2][0].to_json();
+    let mut depth = 0;
+    while let Some(arr) = cur.as_array() {
+        depth += 1;
+        if let Some(first) = arr.first() {
+            cur = first;
+        } else {
+            break;
+        }
+    }
+    assert_eq!(depth, 128);
+    assert_eq!(table.rows[3][0].to_json(), serde_json::Value::Null);
+    assert_eq!(table.rows[4][0].to_json(), serde_json::json!([1]));
+}
+
+#[test]
+fn raw_invalid_utf8_lines_are_counted_as_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bad_utf8.jsonl");
+    std::fs::write(
+        &file,
+        b"{\"a\":\"\xff\"}\n{\"a\":1,\"b\":\"\xff\"}\n{\"a\":\"ok\"}\n",
+    )
+    .unwrap();
+    let table = jsonlscan::scan(
+        &[file],
+        &select(None, &[("a", Expr::field("a"))]),
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(table.stats.invalid, 2);
+    assert_eq!(table.rows, [vec!["ok".into()]]);
+}

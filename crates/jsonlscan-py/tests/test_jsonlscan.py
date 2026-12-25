@@ -162,6 +162,19 @@ def test_extensions_and_single_files(sessions: Path) -> None:
     assert single.rows == [(1,)]
 
 
+@pytest.mark.parametrize("extensions", ["txt", ".txt", ["txt"]])
+def test_one_extension(sessions: Path, extensions: str | list[str]) -> None:
+    (found,) = js.search(sessions, "{", extensions=extensions).files
+    assert Path(found).name == "notes.txt"
+    for every_file in ("*", ""):
+        assert js.search(sessions, "{", extensions=every_file).stats.files == 3
+
+
+def test_is_in_needs_several_values() -> None:
+    with pytest.raises(TypeError, match=r"use \['user'\]"):
+        js.field("type").is_in("user")
+
+
 def test_raw_spec_dicts_work_too(sessions: Path) -> None:
     table = js.query(
         sessions,

@@ -1,5 +1,6 @@
 import json
 import math
+import multiprocessing as mp
 import os
 import signal
 import sys
@@ -326,3 +327,24 @@ def test_sigint_cancels_running_query(tmp_path: Path) -> None:
 
     assert sent
     assert time.monotonic() - sent[0] < 0.5
+
+
+def _fork_child_query(path: str) -> tuple[list[tuple[object, ...]], int, int]:
+    agg = js.aggregate(path, {"n": js.count("a")}, chunk_size=64).rows
+    scanned = len(js.scan(path, {"a": "a"}, chunk_size=64))
+    found = len(js.search(path, '"a":1', chunk_size=64).files)
+    return agg, scanned, found
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fork is Unix-only")
+def test_query_works_in_forked_child_after_parent_query(tmp_path: Path) -> None:
+    path = tmp_path / "r.jsonl"
+    path.write_text('{"a":1}\n' * 200)
+    # Warm rayon's global pool in the parent before forking.
+    assert js.aggregate(path, {"n": js.count("a")}, chunk_size=64).rows == [(200,)]
+    with mp.get_context("fork").Pool(1) as pool:
+        assert pool.apply_async(_fork_child_query, (str(path),)).get(timeout=5) == (
+            [(200,)],
+            200,
+            1,
+        )

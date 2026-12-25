@@ -1,7 +1,7 @@
 //! Running queries over files in parallel.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use indexmap::IndexMap;
 use memchr::memmem::Finder;
@@ -78,16 +78,37 @@ pub struct Matches {
     pub stats: Stats,
 }
 
+/// Process ID that initialized rayon's global pool (0 = not yet used).
+/// After `fork()`, a child inherits the initialized global pool without its worker threads, so
+/// running parallel work on it would deadlock; forked children use a fresh local pool instead.
+static GLOBAL_POOL_PID: AtomicU32 = AtomicU32::new(0);
+
 /// Run `body` on rayon's global pool or on a pool of `threads` threads.
 fn in_pool<T: Send>(threads: Option<usize>, body: impl FnOnce() -> T + Send) -> Result<T, Error> {
-    match threads {
-        Some(0) => Err(SpecError::new("threads must be at least 1").into()),
-        Some(n) => Ok(rayon::ThreadPoolBuilder::new()
-            .num_threads(n)
-            .build()?
-            .install(body)),
-        None => Ok(body()),
-    }
+    let n = match threads {
+        Some(0) => return Err(SpecError::new("threads must be at least 1").into()),
+        Some(n) => n,
+        None => {
+            let pid = std::process::id();
+            let owner = match GLOBAL_POOL_PID.compare_exchange(
+                0,
+                pid,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => pid,
+                Err(existing) => existing,
+            };
+            if owner == pid {
+                return Ok(body());
+            }
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+        }
+    };
+    Ok(rayon::ThreadPoolBuilder::new()
+        .num_threads(n)
+        .build()?
+        .install(body))
 }
 
 /// The compiled parts every line goes through.

@@ -8,7 +8,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import jsonlscan as js
 
@@ -193,6 +193,36 @@ def test_invalid_queries_raise(sessions: Path) -> None:
         js.scan(sessions, {"a": "a"}, where=js.field("a").eq(object()))  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="unknown JSON type"):
         js.field("a").is_type("text")  # ty: ignore[invalid-argument-type]
+
+
+def test_chained_predicates_stay_flat(sessions: Path) -> None:
+    a, b, c = (js.field("type").eq(name) for name in ("user", "assistant", "summary"))
+    specs = [p.to_spec() for p in (a, b, c)]
+    assert (a | b | c).to_spec() == {"op": "or", "args": specs}
+    assert (a & (b & c)).to_spec() == {"op": "and", "args": specs}
+    assert (a | b & c).to_spec() == {"op": "or", "args": [specs[0], (b & c).to_spec()]}
+    chain = a
+    for i in range(3000):
+        chain = chain | js.field("type").eq(str(i))
+    assert len(js.scan(sessions, {"t": "type"}, where=chain)) == 2
+
+
+def test_deeply_nested_specs_raise(sessions: Path) -> None:
+    def scan(where: js.PredicateLike) -> int:
+        return len(js.scan(sessions, {"t": "type"}, where=where))
+
+    nested: dict[str, Any] = {"op": "exists", "expr": "type"}
+    for _ in range(400):
+        nested = {"op": "not", "arg": nested}
+    assert scan(nested) == 7
+    for _ in range(100_000):
+        nested = {"op": "not", "arg": nested}
+    with pytest.raises(ValueError, match="nested deeper"):
+        scan(nested)
+    endless: dict[str, Any] = {"op": "not"}
+    endless["arg"] = endless
+    with pytest.raises(ValueError, match="nested deeper"):
+        scan(endless)
 
 
 def test_missing_paths_are_reported(sessions: Path) -> None:

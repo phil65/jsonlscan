@@ -607,6 +607,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "simdutf8",
  "sonic-rs",
  "tempfile",
  "thiserror",

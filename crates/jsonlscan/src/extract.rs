@@ -153,9 +153,13 @@ impl PathTree {
 
     /// The values of the paths in `line`, by slot. `None` when the line isn't valid JSON.
     pub(crate) fn extract<'a>(&self, line: &'a [u8]) -> Option<Vec<Option<LazyValue<'a>>>> {
-        let line_str = std::str::from_utf8(line).ok()?;
+        // Once per line, with `simdutf8`: `std`'s check is 2.5x slower on text that isn't ASCII.
+        self.extract_str(simdutf8::basic::from_utf8(line).ok()?)
+    }
+
+    fn extract_str<'a>(&self, line: &'a str) -> Option<Vec<Option<LazyValue<'a>>>> {
         let mut out: Vec<Option<LazyValue<'a>>> = (0..self.len).map(|_| None).collect();
-        let mut de = sonic_rs::Deserializer::from_str(line_str).utf8_lossy();
+        let mut de = sonic_rs::Deserializer::from_str(line).utf8_lossy();
         let seed = NodeSeed {
             node: &self.root,
             out: &mut out,
@@ -170,11 +174,11 @@ impl PathTree {
     /// isn't valid JSON.
     fn extract_into<'a>(
         &self,
-        text: &'a [u8],
+        text: &'a str,
         slots: &[usize],
         out: &mut [Option<LazyValue<'a>>],
     ) -> bool {
-        let Some(values) = self.extract(text) else {
+        let Some(values) = self.extract_str(text) else {
             return false;
         };
         for (i, slot) in slots.iter().enumerate() {
@@ -187,7 +191,7 @@ impl PathTree {
 struct NodeSeed<'n, 'o, 'a> {
     node: &'n Node,
     out: &'o mut [Option<LazyValue<'a>>],
-    line: &'a [u8],
+    line: &'a str,
 }
 
 impl<'de: 'a, 'a> DeserializeSeed<'de> for NodeSeed<'_, '_, 'a> {
@@ -205,7 +209,7 @@ impl<'de: 'a, 'a> DeserializeSeed<'de> for NodeSeed<'_, '_, 'a> {
         let value = LazyValue::deserialize(deserializer)?;
         if let Some((tree, slots)) = &self.node.nested {
             // Deeper paths: the same extraction on the value's text, a part of the line.
-            let raw = value.as_raw_str().as_bytes();
+            let raw = value.as_raw_str();
             let text = (raw.as_ptr() as usize)
                 .checked_sub(self.line.as_ptr() as usize)
                 .and_then(|start| self.line.get(start..start.checked_add(raw.len())?));
@@ -254,7 +258,7 @@ impl<'de> serde::Deserialize<'de> for Key<'de> {
 struct NodeVisitor<'n, 'o, 'a> {
     node: &'n Node,
     out: &'o mut [Option<LazyValue<'a>>],
-    line: &'a [u8],
+    line: &'a str,
 }
 
 impl<'de: 'a, 'a> Visitor<'de> for NodeVisitor<'_, '_, 'a> {

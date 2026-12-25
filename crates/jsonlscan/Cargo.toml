@@ -18,6 +18,7 @@ memmap2.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+simdutf8.workspace = true
 sonic-rs.workspace = true
 thiserror.workspace = true
 

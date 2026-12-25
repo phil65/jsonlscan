@@ -85,6 +85,22 @@ fn aggregate_as_tsv_with_stats() {
 }
 
 #[test]
+fn floats_are_exact() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let line = r#"{"x":0.47584800000000005,"o":{"v":[0.47584800000000005]}}"#;
+    std::fs::write(dir.path().join("f.jsonl"), line).expect("write");
+    let out = jsonlscan(&[
+        "scan",
+        path(dir.path()),
+        "--select",
+        r#"{"x":"x","o":"o"}"#,
+        "--where",
+        r#"{"op":"eq","expr":"x","value":0.47584800000000005}"#,
+    ]);
+    assert_eq!(stdout(&out), format!("{line}\n"));
+}
+
+#[test]
 fn query_from_a_spec_file() {
     let dir = corpus();
     let spec = dir.path().join("spec.json");

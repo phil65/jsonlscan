@@ -555,6 +555,36 @@ fn lines_broken_after_the_read_fields_are_invalid() {
 }
 
 #[test]
+fn lines_that_are_not_utf_8_are_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = [dir.path().join("l.jsonl")];
+    std::fs::write(
+        &files[0],
+        b"{\"a\":\"M\xFCnchen\",\"n\":1}\n{\"a\":\"M\xC3\xBCnchen\",\"n\":2}\n{\"n\":3,\"z\":\"\xE6\x97\"}\n",
+    )
+    .unwrap();
+    let query = select(
+        None,
+        &[
+            ("a", Expr::field("a").slice(0, Some(3))),
+            ("n", Expr::field("n")),
+        ],
+    );
+    let table = jsonlscan::scan(&files, &query, &Options::default()).unwrap();
+    assert_eq!(table.stats.invalid, 2);
+    assert_eq!(table.rows, [vec![Value::from("Mün"), Value::Int(2)]]);
+
+    // `raw` doesn't need the line parsed: what isn't UTF-8 is replaced.
+    let query = select(None, &[("raw", Expr::Raw)]);
+    let table = jsonlscan::scan(&files, &query, &Options::default()).unwrap();
+    assert_eq!(table.stats.invalid, 0);
+    assert_eq!(
+        table.rows[0][0],
+        Value::from("{\"a\":\"M\u{fffd}nchen\",\"n\":1}")
+    );
+}
+
+#[test]
 fn the_file_is_a_string_in_conditions_and_aggregates() {
     let dir = tempfile::tempdir().unwrap();
     let z = write(dir.path(), "z.jsonl", "{\"a\":1}\n");

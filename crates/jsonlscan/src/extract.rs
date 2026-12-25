@@ -152,8 +152,10 @@ impl PathTree {
         }
     }
 
-    /// The values of the paths in `line`, by slot. `None` when the line isn't valid JSON.
+    /// The values of the paths in `line`, by slot. `None` when the line isn't valid JSON, which
+    /// includes being UTF-8.
     pub(crate) fn extract<'a>(&self, line: &'a [u8]) -> Option<Vec<Option<LazyValue<'a>>>> {
+        // The strings of a `LazyValue` rely on this check: `Deserializer::end` doesn't report it.
         // Once per line, with `simdutf8`: `std`'s check is 2.5x slower on text that isn't ASCII.
         let line = simdutf8::basic::from_utf8(line).ok()?;
         // sonic-rs can't visit a number outside the float range (`1e400`, valid JSON). Looking
@@ -404,6 +406,34 @@ mod tests {
         assert_eq!(run(&["type"], r#"{"type":"user","a":1, BROKEN"#), None);
         assert_eq!(run(&["type"], r#"{"type":"user"} x"#), None);
         assert_eq!(run(&["type"], r#"{"type":"user","z":[1,2"#), None);
+    }
+
+    #[test]
+    fn lines_are_utf_8() {
+        let paths = ["a", "a.b", "c"].map(|p| FieldPath::parse(p).unwrap());
+        let tree = PathTree::new(&paths);
+        let valid = |line: &[u8]| tree.extract(line).is_some();
+        assert!(valid(
+            "{\"a\":{\"b\":\"ü\"},\"c\":\"日\",\"ä\":\"😀\"}".as_bytes()
+        ));
+        for bytes in [
+            &b"\xFC"[..],
+            b"\xF0",
+            b"\xE6\x97",
+            b"\xED\xA0\x80",
+            b"\xC0\x80",
+        ] {
+            let line =
+                |before: &str, after: &str| [before.as_bytes(), bytes, after.as_bytes()].concat();
+            // In a wanted value, below one, in other values and keys, and outside of strings.
+            assert!(!valid(&line("{\"a\":\"x", "\"}")));
+            assert!(!valid(&line("{\"c\":\"", "x\"}")));
+            assert!(!valid(&line("{\"a\":{\"b\":\"x", "\"}}")));
+            assert!(!valid(&line("{\"z\":\"", "\",\"c\":1}")));
+            assert!(!valid(&line("{\"c\":1,\"z\":\"", "\"}")));
+            assert!(!valid(&line("{\"c\":1,\"", "\":2}")));
+            assert!(!valid(&line("{\"c\":1}", "")));
+        }
     }
 
     #[test]

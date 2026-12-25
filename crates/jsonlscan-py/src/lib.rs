@@ -12,8 +12,13 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
-/// Convert a spec built from plain Python data (dicts, lists, str, int, float, bool, None).
-fn to_json(obj: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
+/// How deep dicts and lists can be nested in a spec: everything that reads it is recursive, and
+/// overflowing the stack ends the process.
+const MAX_SPEC_DEPTH: usize = 500;
+
+/// Convert a spec built from plain Python data (dicts, lists, str, int, float, bool, None) with
+/// at most `depth` levels of dicts and lists.
+fn to_json(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<serde_json::Value> {
     if obj.is_none() {
         return Ok(serde_json::Value::Null);
     }
@@ -41,27 +46,38 @@ fn to_json(obj: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
     if let Ok(s) = obj.cast::<PyString>() {
         return Ok(serde_json::Value::String(s.to_str()?.to_owned()));
     }
+    // Also the way out of a dict or list that contains itself.
+    let below = || {
+        depth.checked_sub(1).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "a spec can't be nested deeper than {MAX_SPEC_DEPTH} levels"
+            ))
+        })
+    };
     if let Ok(d) = obj.cast::<PyDict>() {
+        let depth = below()?;
         let mut map = serde_json::Map::with_capacity(d.len());
         for (key, value) in d.iter() {
             let key = key.cast::<PyString>().map_err(|_| {
                 PyTypeError::new_err(format!("spec keys must be strings, got {key}"))
             })?;
-            map.insert(key.to_str()?.to_owned(), to_json(&value)?);
+            map.insert(key.to_str()?.to_owned(), to_json(&value, depth)?);
         }
         return Ok(serde_json::Value::Object(map));
     }
     if let Ok(list) = obj.cast::<PyList>() {
+        let depth = below()?;
         return list
             .iter()
-            .map(|item| to_json(&item))
+            .map(|item| to_json(&item, depth))
             .collect::<PyResult<_>>()
             .map(serde_json::Value::Array);
     }
     if let Ok(tuple) = obj.cast::<PyTuple>() {
+        let depth = below()?;
         return tuple
             .iter()
-            .map(|item| to_json(&item))
+            .map(|item| to_json(&item, depth))
             .collect::<PyResult<_>>()
             .map(serde_json::Value::Array);
     }
@@ -165,7 +181,7 @@ fn table_to_py(py: Python<'_>, table: Table) -> PyResult<Py<PyAny>> {
 }
 
 fn spec<T: serde::de::DeserializeOwned>(obj: &Bound<'_, PyAny>) -> PyResult<T> {
-    let value = to_json(obj)?;
+    let value = to_json(obj, MAX_SPEC_DEPTH)?;
     serde_json::from_value(value).map_err(|e| PyValueError::new_err(format!("invalid query: {e}")))
 }
 

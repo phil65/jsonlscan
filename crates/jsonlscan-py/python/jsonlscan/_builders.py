@@ -126,6 +126,18 @@ class Expr:
         return Predicate({"op": "ends_with", "expr": self._spec, "value": suffix})
 
 
+def _combine(op: Literal["and", "or"], *specs: JsonValue) -> JsonValue:
+    """The specs joined with ``op``, flat, so that long chains don't nest deeply."""
+    args: list[JsonValue] = []
+    for spec in specs:
+        match spec:
+            case {"op": inner, "args": list(items), **rest} if inner == op and not rest:
+                args += items
+            case _:
+                args.append(spec)
+    return {"op": op, "args": args}
+
+
 class Predicate:
     """A condition on a line. Combine with ``&``, ``|`` and ``~``."""
 
@@ -142,10 +154,10 @@ class Predicate:
         return f"Predicate({self._spec!r})"
 
     def __and__(self, other: PredicateLike) -> Predicate:
-        return Predicate({"op": "and", "args": [self._spec, predicate_spec(other)]})
+        return Predicate(_combine("and", self._spec, predicate_spec(other)))
 
     def __or__(self, other: PredicateLike) -> Predicate:
-        return Predicate({"op": "or", "args": [self._spec, predicate_spec(other)]})
+        return Predicate(_combine("or", self._spec, predicate_spec(other)))
 
     def __invert__(self) -> Predicate:
         return Predicate({"op": "not", "arg": self._spec})

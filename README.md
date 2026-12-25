@@ -254,7 +254,8 @@ written: `[1,2]` and `[1, 2]` are two values.
 - **Unreadable files** are listed in `stats.errors`, also not fatal, as are paths that aren't
   regular files (pipes, devices: they can't be split into chunks).
 - **Files** are read in their listed order; directories are walked recursively in name order,
-  symlinked directories are not followed.
+  symlinked directories are not followed. A file found by several paths (a relative and an
+  absolute one, or a symlink to it) is read once, under the first.
 - **The prefilter** only uses text that JSON writers put down as is: ASCII letters, digits,
   space and `!#$%()*,-.:;?@[]^_{|}~`. Not `"` and `\` (always escaped), `/` (PHP), `<`, `>`,
   `&` (Go, Rails, Gson), `=` and `'` (Gson), `+` and `` ` `` (.NET), or non-ASCII (Python's

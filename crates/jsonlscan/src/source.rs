@@ -152,8 +152,9 @@ impl Sources {
         sources
     }
 
+    /// Add a file, unless it was added by another path (relative and absolute, or a symlink).
     fn add(&mut self, path: PathBuf, size: u64, seen: &mut HashSet<PathBuf>) {
-        if seen.insert(path.clone()) {
+        if seen.insert(std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
             self.names.push(path.to_string_lossy().into_owned());
             self.paths.push(path);
             self.sizes.push(size);
@@ -524,6 +525,26 @@ mod tests {
                 .collect();
             assert_eq!(parts, ["aa\nbbbb", "cc"], "mmap: {mmap}");
         }
+    }
+
+    #[test]
+    fn a_file_is_added_once_by_whatever_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::write(logs.join("a.jsonl"), "{}\n").unwrap();
+        std::fs::write(logs.join("b.jsonl"), "{}\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("b.jsonl", logs.join("latest.jsonl")).unwrap();
+        let inputs = [
+            logs.join("b.jsonl"),
+            logs.clone(),
+            logs.join("..").join("logs"),
+            dir.path().join("logs/../logs/a.jsonl"),
+        ];
+        let sources = Sources::expand(&inputs, &Options::default());
+        assert_eq!(sources.paths, [logs.join("b.jsonl"), logs.join("a.jsonl")]);
+        assert!(sources.errors.is_empty());
     }
 
     #[test]

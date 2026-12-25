@@ -131,3 +131,28 @@ test("deep and large values don't fail a query", async () => {
   const spec = { aggregate: { all: { op: "distinct", expr: "v" } } };
   assert.equal(aggregateSync([file], spec).rows[0][0][4].length, 1_000_000);
 });
+
+test("large integers are BigInts", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jsonlscan-bigint-"));
+  const file = path.join(dir, "v.jsonl");
+  const ids = ["9007199254740991", "9007199254740992", "-9007199254740993", "18446744073709551615"];
+  fs.writeFileSync(file, [...ids, '"18446744073709551616"', "[9007199254740993]"].map((v) => `{"id":${v}}`).join("\n"));
+  const find = (where) => scanSync([file], { select: { id: "id" }, where }).rows.map((row) => row[0]);
+  assert.deepEqual(find(), [
+    9007199254740991,
+    9007199254740992n,
+    -9007199254740993n,
+    18446744073709551615n,
+    "18446744073709551616",
+    [9007199254740993n],
+  ]);
+  assert.deepEqual(find({ op: "gt", expr: "id", value: 9007199254740992n }), [18446744073709551615n]);
+  assert.deepEqual(find({ op: "in", expr: "id", values: [2n ** 64n - 1n, -(2n ** 63n)] }), [18446744073709551615n]);
+  // Without a type of its own, a larger one was compared as a string.
+  const large = { op: "eq", expr: "id", value: 2n ** 64n };
+  for (const where of [large, { ...large, value: -(2n ** 63n) - 1n }, { op: "or", args: [{ op: "in", expr: "id", values: [1, 2n ** 64n] }] }]) {
+    assert.throws(() => find(where), /integer out of range/);
+    await assert.rejects(aggregate([file], { where, aggregate: { n: { op: "count" } } }), /integer out of range/);
+  }
+  assert.deepEqual(find({ ...large, value: "18446744073709551616" }), ["18446744073709551616"]);
+});

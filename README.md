@@ -150,6 +150,10 @@ console.log(table.columns, table.rows, table.stats);
 `scan`, `aggregate` and `search` return promises and run on a worker thread (`scanSync`,
 `aggregateSync` and `searchSync` block). Rows are arrays of values, in the order of `columns`.
 
+Integers that aren't safe as a `number` (from 2^53 up, from -2^53 down) are `BigInt`s, also
+inside arrays and objects; `JSON.stringify` needs a replacer for them. Comparison values can be
+`BigInt`s, too, if they fit 64 bits.
+
 <!-- --8<-- [end:node] -->
 
 ## Rust

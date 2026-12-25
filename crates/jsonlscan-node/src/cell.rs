@@ -54,7 +54,7 @@ unsafe fn to_js(env: sys::napi_env, value: &Value) -> Result<sys::napi_value> {
     }
 }
 
-/// A number, or a `BigInt` when a number isn't exact (from 2^53).
+/// A `number`, or a `BigInt` when the integer isn't safe as one.
 unsafe fn integer(env: sys::napi_env, n: impl Into<serde_json::Number>) -> Result<sys::napi_value> {
     unsafe { serde_json::Number::to_napi_value(env, n.into()) }
 }

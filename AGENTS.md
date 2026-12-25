@@ -61,7 +61,7 @@ cd crates/jsonlscan-node && bun install --frozen-lockfile && bun run build:debug
   before the chunk to know whether a line starts at its first byte, and reads past the chunk
   end to finish its last line. `count_line_starts` must agree (line numbers).
 - **The prefilter only uses literals JSON writers put down as is** (`plan::literal_safe`;
-  Go, Gson and PHP escape some ASCII), and only requirements a match implies: no literal from
+  Go, Gson, PHP and .NET escape some ASCII), and only requirements a match implies: no literal from
   `not`, from numbers, from expressions not read from the line, or from an `or` with a branch
   without one. One `memmem` pass per literal: Aho-Corasick measured 2x slower on JSON
   literals (they start with `"`).

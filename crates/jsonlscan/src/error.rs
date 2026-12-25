@@ -35,6 +35,9 @@ pub enum Error {
     /// The thread pool couldn't be built.
     #[error("could not start the thread pool: {0}")]
     ThreadPool(#[from] rayon::ThreadPoolBuildError),
+    /// The query was cancelled via [`crate::Options::cancel`].
+    #[error("query cancelled")]
+    Cancelled,
 }
 
 /// A file that couldn't be read (completely or at all).

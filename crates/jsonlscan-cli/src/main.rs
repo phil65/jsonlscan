@@ -130,6 +130,7 @@ impl Files {
             } else {
                 jsonlscan::Mmap::OFF
             },
+            cancel: None,
         }
     }
 }

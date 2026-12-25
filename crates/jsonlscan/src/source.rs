@@ -4,11 +4,13 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::FileError;
 
 /// How a scan finds and reads its files.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Options {
     /// Worker threads; `None` for one per CPU (rayon's global pool).
     pub threads: Option<usize>,
@@ -26,7 +28,28 @@ pub struct Options {
     pub recursive: bool,
     /// Map files instead of reading them (only `unsafe` code can turn it on).
     pub mmap: Mmap,
+    /// Cooperative cancellation flag; when set to `true`, a running query stops promptly and
+    /// returns [`crate::Error::Cancelled`].
+    pub cancel: Option<Arc<AtomicBool>>,
 }
+
+impl PartialEq for Options {
+    fn eq(&self, other: &Self) -> bool {
+        self.threads == other.threads
+            && self.chunk_size == other.chunk_size
+            && self.prefilter == other.prefilter
+            && self.extensions == other.extensions
+            && self.recursive == other.recursive
+            && self.mmap == other.mmap
+            && match (&self.cancel, &other.cancel) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for Options {}
 
 /// Whether files are mapped into memory instead of read: no copy out of the page cache,
 /// faster when many threads read cached files. Off by default; [`Mmap::on`] is `unsafe`.
@@ -67,6 +90,12 @@ impl Options {
             })
             .max(1)
     }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
 }
 
 impl Default for Options {
@@ -78,6 +107,7 @@ impl Default for Options {
             extensions: vec!["jsonl".to_owned()],
             recursive: true,
             mmap: Mmap::OFF,
+            cancel: None,
         }
     }
 }
@@ -102,6 +132,9 @@ impl Sources {
         };
         let mut seen = HashSet::new();
         for input in inputs {
+            if options.is_cancelled() {
+                break;
+            }
             match std::fs::metadata(input) {
                 Ok(meta) if meta.is_dir() => sources.walk(input, options, &mut seen),
                 Ok(meta) if meta.is_file() => sources.add(input.clone(), meta.len(), &mut seen),
@@ -142,6 +175,9 @@ impl Sources {
         let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
         entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
+            if options.is_cancelled() {
+                return;
+            }
             let path = entry.path();
             // Symlinked directories aren't followed (they could loop); symlinked files are.
             let Ok(file_type) = entry.file_type() else {

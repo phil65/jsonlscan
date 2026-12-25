@@ -690,3 +690,34 @@ fn devices_and_pipes_are_reported() {
     assert_eq!(table.stats.errors.len(), 1);
     assert!(table.stats.errors[0].message.contains("not a regular file"));
 }
+
+#[test]
+fn cancelled_queries_return_cancelled_error() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let (_dir, files) = sessions();
+    let cancel = Arc::new(AtomicBool::new(true));
+    let options = Options {
+        cancel: Some(cancel),
+        ..Options::default()
+    };
+    assert!(matches!(
+        jsonlscan::scan(
+            &files,
+            &select(None, &[("t", Expr::field("type"))]),
+            &options
+        ),
+        Err(jsonlscan::Error::Cancelled)
+    ));
+    let mut agg = AggregateQuery::default();
+    agg.aggregate.insert("n".into(), Aggregate::count());
+    assert!(matches!(
+        jsonlscan::aggregate(&files, &agg, &options),
+        Err(jsonlscan::Error::Cancelled)
+    ));
+    assert!(matches!(
+        jsonlscan::search(&files, b"opus", &options),
+        Err(jsonlscan::Error::Cancelled)
+    ));
+}

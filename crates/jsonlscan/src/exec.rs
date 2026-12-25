@@ -105,11 +105,15 @@ impl LinePlan {
         chunk: &ChunkData,
         file: &str,
         first_line_no: u64,
+        cancel: Option<&AtomicBool>,
         stats: &mut Stats,
         mut on_match: impl FnMut(&LineCtx<'_>),
     ) {
         stats.bytes += chunk.owned_len();
         for (line_no, (offset, mut line)) in (first_line_no + 1..).zip(chunk.lines()) {
+            if line_no & 1023 == 0 && cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return;
+            }
             if offset == 0 {
                 line = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line);
             }
@@ -167,6 +171,9 @@ fn plan_chunks(
     let counts: Vec<Result<u64, FileError>> = tasks
         .par_iter()
         .map(|t| {
+            if options.is_cancelled() {
+                return Ok(0);
+            }
             count_line_starts(&sources.paths[t.file as usize], *t).map_err(|e| FileError {
                 path: sources.names[t.file as usize].clone(),
                 message: e.to_string(),
@@ -231,14 +238,21 @@ pub fn scan(paths: &[PathBuf], query: &SelectQuery, options: &Options) -> Result
         uses_line,
     };
     let sources = Sources::expand(paths, options);
+    if options.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
 
     let (rows, mut stats) = in_pool(options.threads, || {
         let (tasks, count_errors) = plan_chunks(&sources, options, plan.uses_line);
+        let cancel = options.cancel.as_deref();
         let parts: Vec<(Vec<Vec<Val>>, Stats)> = tasks
             .par_iter()
             .map(|(task, before)| {
                 let mut stats = Stats::default();
                 let mut rows = Vec::new();
+                if options.is_cancelled() {
+                    return (rows, stats);
+                }
                 match read_chunk(
                     &sources.paths[task.file as usize],
                     *task,
@@ -248,6 +262,7 @@ pub fn scan(paths: &[PathBuf], query: &SelectQuery, options: &Options) -> Result
                         &chunk,
                         &sources.names[task.file as usize],
                         *before,
+                        cancel,
                         &mut stats,
                         |ctx| {
                             rows.push(
@@ -275,6 +290,9 @@ pub fn scan(paths: &[PathBuf], query: &SelectQuery, options: &Options) -> Result
         }
         (rows, stats)
     })?;
+    if options.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     stats.finish(sources.names.len(), sources.errors);
     let rows = rows
         .into_iter()
@@ -348,10 +366,14 @@ pub fn aggregate(
         uses_line,
     };
     let sources = Sources::expand(paths, options);
+    if options.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     let new_states = || aggs.iter().map(|a| AggState::new(a.op)).collect::<Vec<_>>();
 
     let (groups, mut stats) = in_pool(options.threads, || {
         let (tasks, count_errors) = plan_chunks(&sources, options, plan.uses_line);
+        let cancel = options.cancel.as_deref();
         let (groups, mut stats) = tasks
             .par_iter()
             // One group map per run of chunks a thread takes (not per chunk): `fold` goes
@@ -359,6 +381,9 @@ pub fn aggregate(
             .fold(
                 || (Groups::new(), Stats::default()),
                 |(mut groups, mut stats), (task, before)| {
+                    if options.is_cancelled() {
+                        return (groups, stats);
+                    }
                     match read_chunk(
                         &sources.paths[task.file as usize],
                         *task,
@@ -369,6 +394,7 @@ pub fn aggregate(
                                 &chunk,
                                 &sources.names[task.file as usize],
                                 *before,
+                                cancel,
                                 &mut stats,
                                 |ctx| {
                                     let key_values: Vec<Option<ValRef<'_>>> =
@@ -402,6 +428,9 @@ pub fn aggregate(
         stats.errors.splice(0..0, count_errors);
         (groups, stats)
     })?;
+    if options.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     stats.finish(sources.names.len(), sources.errors);
 
     let mut groups = groups;
@@ -446,6 +475,9 @@ pub fn search(paths: &[PathBuf], needle: &[u8], options: &Options) -> Result<Mat
     }
     let finder = Finder::new(needle);
     let sources = Sources::expand(paths, options);
+    if options.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     let found: Vec<AtomicBool> = sources
         .names
         .iter()
@@ -457,6 +489,9 @@ pub fn search(paths: &[PathBuf], needle: &[u8], options: &Options) -> Result<Mat
             .par_iter()
             .map(|task| {
                 let mut stats = Stats::default();
+                if options.is_cancelled() {
+                    return stats;
+                }
                 // Another chunk of this file found it already.
                 if found[task.file as usize].load(Ordering::Relaxed) {
                     return stats;
@@ -482,6 +517,9 @@ pub fn search(paths: &[PathBuf], needle: &[u8], options: &Options) -> Result<Mat
                 a
             })
     })?;
+    if options.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     stats.finish(sources.names.len(), sources.errors);
     let files = sources
         .names

@@ -93,6 +93,8 @@ prompts = js.scan(
 hits = js.search("~/.claude/projects", "9f3c2a1e-0d4b")
 ```
 
+Predicates are combined with `&`, `|` and `~`; `and`, `or` and `not` raise a `TypeError`.
+
 `scan` and `aggregate` return a `Table` (`columns`, `rows` as tuples, `dicts()`, `column(name)`,
 `stats`); `search` returns `Matches` (`files`, `stats`). The interpreter is released while a
 query runs; on a free-threaded interpreter the module keeps the GIL off.
@@ -121,8 +123,8 @@ jsonlscan query logs/ @query.json         # a whole spec from a file
 jsonlscan search ~/.claude/projects 9f3c2a1e-0d4b
 ```
 
-Output is JSON Lines by default (`--format json` / `tsv`). `--stats` prints counts and
-unreadable files to stderr.
+Output is JSON Lines by default (`--format json` / `tsv`; in TSV, tabs and line breaks in
+strings become spaces). `--stats` prints counts and unreadable files to stderr.
 
 <!-- --8<-- [end:cli] -->
 
@@ -147,6 +149,10 @@ console.log(table.columns, table.rows, table.stats);
 
 `scan`, `aggregate` and `search` return promises and run on a worker thread (`scanSync`,
 `aggregateSync` and `searchSync` block). Rows are arrays of values, in the order of `columns`.
+
+Integers that aren't safe as a `number` (from 2^53 up, from -2^53 down) are `BigInt`s, also
+inside arrays and objects; `JSON.stringify` needs a replacer for them. Comparison values can be
+`BigInt`s, too, if they fit 64 bits.
 
 <!-- --8<-- [end:node] -->
 
@@ -246,11 +252,14 @@ written: `[1,2]` and `[1, 2]` are two values.
 - **Invalid lines** don't fail a query: they are counted in `stats.invalid` and left out. A
   line is valid when all of it is valid JSON (a line cut off by a crash isn't, even if the
   fields a query reads are complete). A line is only parsed when the query reads fields and
-  it passes the prefilter, so a query reading no fields doesn't notice invalid lines.
+  it passes the prefilter, so a query reading no fields doesn't notice invalid lines. Lone
+  UTF-16 surrogate escapes (such as `"\ud83d"`) in strings and keys are replaced with U+FFFD,
+  and arrays or objects nested deeper than 512 levels become `null`.
 - **Unreadable files** are listed in `stats.errors`, also not fatal, as are paths that aren't
   regular files (pipes, devices: they can't be split into chunks).
 - **Files** are read in their listed order; directories are walked recursively in name order,
-  symlinked directories are not followed.
+  symlinked directories are not followed. A file found by several paths (a relative and an
+  absolute one, or a symlink to it) is read once, under the first.
 - **The prefilter** only uses text that JSON writers put down as is: ASCII letters, digits,
   space and `!#$%()*,-.:;?@[]^_{|}~`. Not `"` and `\` (always escaped), `/` (PHP), `<`, `>`,
   `&` (Go, Rails, Gson), `=` and `'` (Gson), `+` and `` ` `` (.NET), or non-ASCII (Python's

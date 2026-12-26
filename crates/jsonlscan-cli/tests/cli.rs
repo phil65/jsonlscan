@@ -85,6 +85,22 @@ fn aggregate_as_tsv_with_stats() {
 }
 
 #[test]
+fn tsv_keeps_rows_and_columns() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let line = r#"{"id":1,"msg":"10%\r100%\r\nto\tdo"}"#;
+    std::fs::write(dir.path().join("a.jsonl"), line).expect("write");
+    let out = jsonlscan(&[
+        "scan",
+        path(dir.path()),
+        "--select",
+        r#"{"id":"id","the\tmsg\r\n":"msg"}"#,
+        "--format",
+        "tsv",
+    ]);
+    assert_eq!(stdout(&out), "id\tthe msg  \n1\t10% 100%  to do\n");
+}
+
+#[test]
 fn floats_are_exact() {
     let dir = tempfile::tempdir().expect("temp dir");
     let line = r#"{"x":0.47584800000000005,"o":{"v":[0.47584800000000005]}}"#;

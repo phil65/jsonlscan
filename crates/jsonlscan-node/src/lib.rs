@@ -1,12 +1,17 @@
 //! Node.js / Bun bindings: `scan`, `aggregate` and `search`, as promises (run on libuv's thread
 //! pool, the scan itself on rayon's) and as blocking `*Sync` variants.
 
+mod cell;
+mod spec;
+
 use std::path::PathBuf;
 
+use cell::Cell;
 use jsonlscan::{AggregateQuery, Options, SelectQuery, Stats, Table};
 use napi::bindgen_prelude::AsyncTask;
 use napi::{Env, Error, Result, Status, Task};
 use napi_derive::napi;
+use spec::Spec;
 
 /// How files are found and read.
 #[napi(object)]
@@ -49,12 +54,13 @@ pub struct ScanStats {
     pub errors: Vec<FileError>,
 }
 
-/// Columns and rows; values are JSON values, rows are arrays in column order.
-#[napi(object)]
+/// Columns and rows; values are JSON values (unsafe integers as `BigInt`s), rows are arrays in
+/// column order.
+#[napi(object, object_from_js = false)]
 pub struct ScanTable {
     pub columns: Vec<String>,
     #[napi(ts_type = "unknown[][]")]
-    pub rows: Vec<Vec<serde_json::Value>>,
+    pub rows: Vec<Vec<Cell>>,
     pub stats: ScanStats,
 }
 
@@ -94,8 +100,8 @@ fn table(table: Table) -> ScanTable {
         columns: table.columns,
         rows: table
             .rows
-            .iter()
-            .map(|row| row.iter().map(jsonlscan::Value::to_json).collect())
+            .into_iter()
+            .map(|row| row.into_iter().map(Cell).collect())
             .collect(),
         stats: stats(table.stats),
     }
@@ -141,8 +147,8 @@ fn run_error(error: jsonlscan::Error) -> Error {
 }
 
 enum Job {
-    Scan(serde_json::Value),
-    Aggregate(serde_json::Value),
+    Scan(Spec),
+    Aggregate(Spec),
 }
 
 /// A query run on libuv's thread pool.
@@ -152,16 +158,23 @@ pub struct QueryTask {
     options: Options,
 }
 
+fn query<T: serde::de::DeserializeOwned>(spec: Spec) -> Result<T> {
+    match spec {
+        Spec::Json(value) => {
+            serde_json::from_value(value).map_err(|e| invalid(format!("invalid query: {e}")))
+        }
+        Spec::OutOfRange => Err(invalid("invalid query: integer out of range")),
+    }
+}
+
 fn run(paths: &[PathBuf], job: Job, options: &Options) -> Result<Table> {
     match job {
         Job::Scan(spec) => {
-            let query: SelectQuery =
-                serde_json::from_value(spec).map_err(|e| invalid(format!("invalid query: {e}")))?;
+            let query: SelectQuery = query(spec)?;
             jsonlscan::scan(paths, &query, options).map_err(run_error)
         }
         Job::Aggregate(spec) => {
-            let query: AggregateQuery =
-                serde_json::from_value(spec).map_err(|e| invalid(format!("invalid query: {e}")))?;
+            let query: AggregateQuery = query(spec)?;
             jsonlscan::aggregate(paths, &query, options).map_err(run_error)
         }
     }
@@ -215,7 +228,7 @@ fn paths(paths: Vec<String>) -> Vec<PathBuf> {
 #[napi(ts_return_type = "Promise<ScanTable>")]
 pub fn scan(
     paths: Vec<String>,
-    #[napi(ts_arg_type = "SelectSpec")] spec: serde_json::Value,
+    #[napi(ts_arg_type = "SelectSpec")] spec: Spec,
     options: Option<ScanOptions>,
 ) -> AsyncTask<QueryTask> {
     AsyncTask::new(QueryTask {
@@ -229,7 +242,7 @@ pub fn scan(
 #[napi(ts_return_type = "Promise<ScanTable>")]
 pub fn aggregate(
     paths: Vec<String>,
-    #[napi(ts_arg_type = "AggregateSpec")] spec: serde_json::Value,
+    #[napi(ts_arg_type = "AggregateSpec")] spec: Spec,
     options: Option<ScanOptions>,
 ) -> AsyncTask<QueryTask> {
     AsyncTask::new(QueryTask {
@@ -257,7 +270,7 @@ pub fn search(
 #[napi]
 pub fn scan_sync(
     paths: Vec<String>,
-    #[napi(ts_arg_type = "SelectSpec")] spec: serde_json::Value,
+    #[napi(ts_arg_type = "SelectSpec")] spec: Spec,
     options: Option<ScanOptions>,
 ) -> Result<ScanTable> {
     run(
@@ -272,7 +285,7 @@ pub fn scan_sync(
 #[napi]
 pub fn aggregate_sync(
     paths: Vec<String>,
-    #[napi(ts_arg_type = "AggregateSpec")] spec: serde_json::Value,
+    #[napi(ts_arg_type = "AggregateSpec")] spec: Spec,
     options: Option<ScanOptions>,
 ) -> Result<ScanTable> {
     run(

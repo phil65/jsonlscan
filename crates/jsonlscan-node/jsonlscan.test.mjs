@@ -84,3 +84,75 @@ test("missing files are reported, not thrown", async () => {
   assert.equal(table.stats.errors.length, 1);
   assert.match(table.stats.errors[0].path, /gone\.jsonl$/);
 });
+
+test("surrogates, overflow floats, and deep arrays in JSON values", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jsonlscan-json-"));
+  const deep128 = "[".repeat(128) + "]".repeat(128);
+  const file = path.join(dir, "v.jsonl");
+  fs.writeFileSync(
+    file,
+    '{"text":"cut \\ud83d","m":{"content":"cut \\ud83d"}}\n' +
+      '{"text":"ok","m":[1e400]}\n' +
+      `{"text":"deep","m":${deep128}}\n`,
+  );
+  const table = await scan([file], { select: { text: "text", m: "m" } });
+  assert.equal(table.stats.invalid, 0);
+  assert.deepEqual(table.rows[0], ["cut \ufffd", { content: "cut \ufffd" }]);
+  assert.deepEqual(table.rows[1], ["ok", [null]]);
+  let cur = table.rows[2][1];
+  let depth = 0;
+  while (Array.isArray(cur)) {
+    depth += 1;
+    cur = cur[0];
+  }
+  assert.equal(depth, 128);
+});
+
+test("deep and large values don't fail a query", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jsonlscan-large-"));
+  const nested = (levels) => '{"k":['.repeat(levels / 2) + "]}".repeat(levels / 2);
+  const file = path.join(dir, "v.jsonl");
+  const large = Array(1_000_000).fill(0);
+  const values = [nested(130), nested(512), nested(514), '{"k":[1,-2.5,"é",true,null,{}]}', JSON.stringify(large)];
+  fs.writeFileSync(file, values.map((v, n) => `{"n":${n},"v":${v}}`).join("\n"));
+  const table = await scan([file], { select: { n: "n", v: "v" } });
+  assert.deepEqual(table.rows.map((row) => row[0]), [0, 1, 2, 3, 4]);
+  const depth = (v) => {
+    let levels = 0;
+    for (; v !== undefined; levels += 1) v = Array.isArray(v) ? v[0] : v.k;
+    return levels;
+  };
+  assert.equal(depth(table.rows[0][1]), 130);
+  assert.equal(depth(table.rows[1][1]), 512);
+  assert.equal(table.rows[2][1], null);
+  assert.deepEqual(table.rows[3][1], { k: [1, -2.5, "é", true, null, {}] });
+  assert.equal(table.rows[4][1].length, 1_000_000);
+
+  const spec = { aggregate: { all: { op: "distinct", expr: "v" } } };
+  assert.equal(aggregateSync([file], spec).rows[0][0][4].length, 1_000_000);
+});
+
+test("large integers are BigInts", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jsonlscan-bigint-"));
+  const file = path.join(dir, "v.jsonl");
+  const ids = ["9007199254740991", "9007199254740992", "-9007199254740993", "18446744073709551615"];
+  fs.writeFileSync(file, [...ids, '"18446744073709551616"', "[9007199254740993]"].map((v) => `{"id":${v}}`).join("\n"));
+  const find = (where) => scanSync([file], { select: { id: "id" }, where }).rows.map((row) => row[0]);
+  assert.deepEqual(find(), [
+    9007199254740991,
+    9007199254740992n,
+    -9007199254740993n,
+    18446744073709551615n,
+    "18446744073709551616",
+    [9007199254740993n],
+  ]);
+  assert.deepEqual(find({ op: "gt", expr: "id", value: 9007199254740992n }), [18446744073709551615n]);
+  assert.deepEqual(find({ op: "in", expr: "id", values: [2n ** 64n - 1n, -(2n ** 63n)] }), [18446744073709551615n]);
+  // Without a type of its own, a larger one was compared as a string.
+  const large = { op: "eq", expr: "id", value: 2n ** 64n };
+  for (const where of [large, { ...large, value: -(2n ** 63n) - 1n }, { op: "or", args: [{ op: "in", expr: "id", values: [1, 2n ** 64n] }] }]) {
+    assert.throws(() => find(where), /integer out of range/);
+    await assert.rejects(aggregate([file], { where, aggregate: { n: { op: "count" } } }), /integer out of range/);
+  }
+  assert.deepEqual(find({ ...large, value: "18446744073709551616" }), ["18446744073709551616"]);
+});

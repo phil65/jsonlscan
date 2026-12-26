@@ -1,7 +1,7 @@
 //! Running queries over files in parallel.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use indexmap::IndexMap;
 use memchr::memmem::Finder;
@@ -78,16 +78,38 @@ pub struct Matches {
     pub stats: Stats,
 }
 
+/// Process ID that initialized rayon's global pool (0 = not yet used).
+/// After `fork()`, a child inherits the initialized global pool without its worker threads, so
+/// running parallel work on it would deadlock; forked children use a fresh local pool instead.
+static GLOBAL_POOL_PID: AtomicU32 = AtomicU32::new(0);
+
 /// Run `body` on rayon's global pool or on a pool of `threads` threads.
 fn in_pool<T: Send>(threads: Option<usize>, body: impl FnOnce() -> T + Send) -> Result<T, Error> {
-    match threads {
-        Some(0) => Err(SpecError::new("threads must be at least 1").into()),
-        Some(n) => Ok(rayon::ThreadPoolBuilder::new()
-            .num_threads(n)
-            .build()?
-            .install(body)),
-        None => Ok(body()),
-    }
+    let n = match threads {
+        Some(0) => return Err(SpecError::new("threads must be at least 1").into()),
+        Some(n) => n,
+        None => {
+            let pid = std::process::id();
+            let owner = match GLOBAL_POOL_PID.compare_exchange(
+                0,
+                pid,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => pid,
+                Err(existing) => existing,
+            };
+            if owner == pid {
+                return Ok(body());
+            }
+            // rayon's default, as for the global pool (`RAYON_NUM_THREADS`, or one per CPU)
+            0
+        }
+    };
+    Ok(rayon::ThreadPoolBuilder::new()
+        .num_threads(n)
+        .build()?
+        .install(body))
 }
 
 /// The compiled parts every line goes through.
@@ -110,7 +132,7 @@ impl LinePlan {
         mut on_match: impl FnMut(&LineCtx<'_>),
     ) {
         stats.bytes += chunk.owned_len();
-        for (line_no, (offset, mut line)) in (first_line_no + 1..).zip(chunk.lines()) {
+        'lines: for (line_no, (offset, mut line)) in (first_line_no + 1..).zip(chunk.lines()) {
             if line_no & 1023 == 0 && cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 return;
             }
@@ -137,10 +159,20 @@ impl LinePlan {
                     continue;
                 };
                 lazies = extracted;
-                lazies
-                    .iter()
-                    .map(|lazy| lazy.as_ref().and_then(ValRef::from_lazy))
-                    .collect()
+                let mut slots = Vec::with_capacity(lazies.len());
+                for lazy in &lazies {
+                    match lazy {
+                        Some(lv) => {
+                            let Some(val) = ValRef::from_lazy(lv) else {
+                                stats.invalid += 1;
+                                continue 'lines;
+                            };
+                            slots.push(Some(val));
+                        }
+                        None => slots.push(None),
+                    }
+                }
+                slots
             };
             let ctx = LineCtx {
                 line,

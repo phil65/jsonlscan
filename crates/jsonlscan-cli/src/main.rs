@@ -104,7 +104,8 @@ enum Format {
     Jsonl,
     /// One JSON array of objects.
     Json,
-    /// Tab-separated, with a header; strings as is, other values as JSON.
+    /// Tab-separated, with a header; strings as is (tabs and line breaks become spaces), other
+    /// values as JSON.
     Tsv,
 }
 
@@ -171,12 +172,14 @@ fn write_table(table: &Table, format: Format) -> io::Result<()> {
             out.write_all(b"\n")?;
         }
         Format::Tsv => {
-            writeln!(out, "{}", table.columns.join("\t"))?;
+            let text = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+            let names: Vec<String> = table.columns.iter().map(|c| text(c)).collect();
+            writeln!(out, "{}", names.join("\t"))?;
             for row in &table.rows {
                 let cells: Vec<String> = row
                     .iter()
                     .map(|v| match v {
-                        jsonlscan::Value::String(s) => s.replace(['\t', '\n'], " "),
+                        jsonlscan::Value::String(s) => text(s),
                         other => other.to_json().to_string(),
                     })
                     .collect();

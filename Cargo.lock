@@ -607,6 +607,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "simdutf8",
  "sonic-rs",
  "tempfile",
  "thiserror",
@@ -631,6 +632,7 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
+ "serde",
  "serde_json",
 ]
 

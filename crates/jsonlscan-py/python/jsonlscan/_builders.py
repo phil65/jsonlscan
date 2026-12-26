@@ -5,7 +5,7 @@ that format are accepted everywhere a builder is.
 """
 
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Final, Literal
+from typing import Final, Literal, NoReturn
 
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 type Scalar = bool | int | float | str | None
@@ -60,6 +60,11 @@ class Expr:
 
     def __repr__(self) -> str:
         return f"Expr({self._spec!r})"
+
+    def __bool__(self) -> NoReturn:
+        """An expression isn't true or false: ``a and b`` would leave out ``a``."""
+        msg = "an expression has no truth value: compare it (.eq(), .exists(), ...)"
+        raise TypeError(msg)
 
     def slice(self, start: int = 0, end: int | None = None) -> Expr:
         """Characters ``start:end`` of a string (other values: missing)."""
@@ -159,6 +164,11 @@ class Predicate:
 
     def __repr__(self) -> str:
         return f"Predicate({self._spec!r})"
+
+    def __bool__(self) -> NoReturn:
+        """A predicate isn't true or false: ``p and q`` would leave out ``p``."""
+        msg = "a predicate has no truth value: use &, | and ~ instead of and, or and not"
+        raise TypeError(msg)
 
     def __and__(self, other: PredicateLike) -> Predicate:
         return Predicate(_combine("and", self._spec, predicate_spec(other)))

@@ -30,7 +30,9 @@ Preview with `uvx zensical serve`. Links between README sections use the site's 
   free-threaded (3.14t) wheels; the module declares `gil_used = false`.
 - `crates/jsonlscan-node/`: napi-rs bindings, npm `@phil65/jsonlscan`. Promises run on libuv's
   thread pool (`Task`), `*Sync` variants block. `spec.d.ts` holds the hand-written spec types
-  prepended to the generated `index.d.ts` (`napi.dtsHeaderFile`).
+  prepended to the generated `index.d.ts` (`napi.dtsHeaderFile`). `cell` turns results into JS
+  values and `spec` reads queries: napi's conversion of `serde_json::Value` fails above 128
+  levels or a million values and makes strings of large `BigInt`s.
 - `scripts/bench.py`: jsonlscan vs Python + orjson on a real directory, results compared.
 
 ## Commands

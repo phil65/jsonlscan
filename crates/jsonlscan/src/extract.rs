@@ -11,9 +11,10 @@ use std::fmt;
 
 use serde::Deserialize as _;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use sonic_rs::LazyValue;
+use sonic_rs::{JsonType, JsonValueTrait, LazyValue};
 
 use crate::path::{FieldPath, Segment};
+use crate::value::ValRef;
 
 /// A position in the path tree.
 #[derive(Debug, Default)]
@@ -153,32 +154,76 @@ impl PathTree {
 
     /// The values of the paths in `line`, by slot. `None` when the line isn't valid JSON.
     pub(crate) fn extract<'a>(&self, line: &'a [u8]) -> Option<Vec<Option<LazyValue<'a>>>> {
+        // Once per line, with `simdutf8`: `std`'s check is 2.5x slower on text that isn't ASCII.
+        let line = simdutf8::basic::from_utf8(line).ok()?;
+        // sonic-rs can't visit a number outside the float range (`1e400`, valid JSON). Looking
+        // out for them costs a second pass over what is walked into, so only when it failed.
+        self.extract_str(line, false)
+            .or_else(|| self.extract_str(line, true))
+    }
+
+    fn extract_str<'a>(
+        &self,
+        line: &'a str,
+        any_number: bool,
+    ) -> Option<Vec<Option<LazyValue<'a>>>> {
         let mut out: Vec<Option<LazyValue<'a>>> = (0..self.len).map(|_| None).collect();
-        let mut de = sonic_rs::Deserializer::from_slice(line);
+        let mut de = sonic_rs::Deserializer::from_str(line).utf8_lossy();
         let seed = NodeSeed {
             node: &self.root,
             out: &mut out,
             line,
+            any_number,
         };
         seed.deserialize(&mut de).ok()?;
         de.end().ok()?;
         Some(out)
     }
 
-    /// The values of the paths in `text`, into `out` at `slots` (missing when `text` isn't
-    /// valid JSON, which can't happen for a value of a valid line).
-    fn extract_into<'a>(&self, text: &'a [u8], slots: &[usize], out: &mut [Option<LazyValue<'a>>]) {
-        let values = self.extract(text);
+    /// The values of the paths in `text`, into `out` at `slots`. Returns `false` when `text`
+    /// isn't valid JSON.
+    fn extract_into<'a>(
+        &self,
+        text: &'a str,
+        any_number: bool,
+        slots: &[usize],
+        out: &mut [Option<LazyValue<'a>>],
+    ) -> bool {
+        let Some(values) = self.extract_str(text, any_number) else {
+            return false;
+        };
         for (i, slot) in slots.iter().enumerate() {
-            out[*slot] = values.as_ref().and_then(|v| v[i].clone());
+            out[*slot] = values[i].clone();
         }
+        true
     }
 }
 
 struct NodeSeed<'n, 'o, 'a> {
     node: &'n Node,
     out: &'o mut [Option<LazyValue<'a>>],
-    line: &'a [u8],
+    line: &'a str,
+    /// Whether a number may be outside the float range (see [`PathTree::extract`]).
+    any_number: bool,
+}
+
+impl<'n, 'a> NodeSeed<'n, '_, 'a> {
+    /// For a node below this one.
+    fn child(&mut self, node: &'n Node) -> NodeSeed<'n, '_, 'a> {
+        NodeSeed {
+            node,
+            out: self.out,
+            line: self.line,
+            any_number: self.any_number,
+        }
+    }
+
+    /// The text of `value`, as a part of the line (a string with escapes is a copy).
+    fn text_of(&self, value: &LazyValue<'a>) -> Option<&'a str> {
+        let raw = value.as_raw_str();
+        let start = (raw.as_ptr() as usize).checked_sub(self.line.as_ptr() as usize)?;
+        self.line.get(start..start.checked_add(raw.len())?)
+    }
 }
 
 impl<'de: 'a, 'a> DeserializeSeed<'de> for NodeSeed<'_, '_, 'a> {
@@ -186,22 +231,31 @@ impl<'de: 'a, 'a> DeserializeSeed<'de> for NodeSeed<'_, '_, 'a> {
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         if self.node.slots.is_empty() {
-            let visitor = NodeVisitor {
-                node: self.node,
-                out: self.out,
-                line: self.line,
+            if !self.any_number {
+                return deserializer.deserialize_any(NodeVisitor(self));
+            }
+            let value = LazyValue::deserialize(deserializer)?;
+            return match self.text_of(&value) {
+                Some(text) if matches!(value.get_type(), JsonType::Array | JsonType::Object) => {
+                    sonic_rs::Deserializer::from_str(text)
+                        .utf8_lossy()
+                        .deserialize_any(NodeVisitor(self))
+                        .map_err(de::Error::custom)
+                }
+                // Nothing is below it.
+                _ if ValRef::from_lazy(&value).is_some() => Ok(()),
+                _ => Err(de::Error::custom("invalid value")),
             };
-            return deserializer.deserialize_any(visitor);
         }
         let value = LazyValue::deserialize(deserializer)?;
         if let Some((tree, slots)) = &self.node.nested {
             // Deeper paths: the same extraction on the value's text, a part of the line.
-            let raw = value.as_raw_str().as_bytes();
-            let text = (raw.as_ptr() as usize)
-                .checked_sub(self.line.as_ptr() as usize)
-                .and_then(|start| self.line.get(start..start.checked_add(raw.len())?));
-            match text {
-                Some(text) => tree.extract_into(text, slots, self.out),
+            match self.text_of(&value) {
+                Some(text) => {
+                    if !tree.extract_into(text, self.any_number, slots, self.out) {
+                        return Err(de::Error::custom("invalid nested JSON"));
+                    }
+                }
                 None => slots.iter().for_each(|slot| self.out[*slot] = None),
             }
         }
@@ -238,11 +292,7 @@ impl<'de> serde::Deserialize<'de> for Key<'de> {
 }
 
 /// Walks a value that isn't wanted itself, into the children that are.
-struct NodeVisitor<'n, 'o, 'a> {
-    node: &'n Node,
-    out: &'o mut [Option<LazyValue<'a>>],
-    line: &'a [u8],
-}
+struct NodeVisitor<'n, 'o, 'a>(NodeSeed<'n, 'o, 'a>);
 
 impl<'de: 'a, 'a> Visitor<'de> for NodeVisitor<'_, '_, 'a> {
     type Value = ();
@@ -252,17 +302,14 @@ impl<'de: 'a, 'a> Visitor<'de> for NodeVisitor<'_, '_, 'a> {
     }
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+        let mut seed = self.0;
         while let Some(Key(key)) = map.next_key::<Key<'de>>()? {
-            if let Some(child) = self.node.key(&key) {
+            if let Some(child) = seed.node.key(&key) {
                 // A repeated key: the last one counts, without leftovers of the earlier.
                 for slot in &child.all_slots {
-                    self.out[*slot] = None;
+                    seed.out[*slot] = None;
                 }
-                map.next_value_seed(NodeSeed {
-                    node: child,
-                    out: &mut *self.out,
-                    line: self.line,
-                })?;
+                map.next_value_seed(seed.child(child))?;
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
@@ -271,16 +318,11 @@ impl<'de: 'a, 'a> Visitor<'de> for NodeVisitor<'_, '_, 'a> {
     }
 
     fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+        let mut seed = self.0;
         let mut index = 0;
         loop {
-            let more = match self.node.index(index) {
-                Some(child) => seq
-                    .next_element_seed(NodeSeed {
-                        node: child,
-                        out: &mut *self.out,
-                        line: self.line,
-                    })?
-                    .is_some(),
+            let more = match seed.node.index(index) {
+                Some(child) => seq.next_element_seed(seed.child(child))?.is_some(),
                 None => seq.next_element::<IgnoredAny>()?.is_some(),
             };
             if !more {
@@ -385,6 +427,51 @@ mod tests {
             run(&["a.b", "a[0]"], r#"{"a":[7]}"#),
             some(&[None, Some("7")])
         );
+    }
+
+    #[test]
+    fn numbers_outside_the_float_range_are_valid() {
+        for number in ["1e400", "-1e400", &"9".repeat(400)] {
+            assert_eq!(run(&["a.b"], number), some(&[None]));
+            let line = format!(r#"{{"a":{number},"c":{{"d":[{number},{{"e":1}}]}}}}"#);
+            assert_eq!(
+                run(&["a.b", "a[0]", "c.d[0].x", "c.d[1].e"], &line),
+                some(&[None, None, None, Some("1")])
+            );
+            assert_eq!(
+                run(&["a", "a.b", "c.d", "c.d[0].x", "c.d[1].e"], &line),
+                some(&[
+                    Some(number),
+                    None,
+                    Some(&format!(r#"[{number},{{"e":1}}]"#)),
+                    None,
+                    Some("1")
+                ])
+            );
+            // What the rest of the line holds doesn't matter, but it has to be valid.
+            for (rest, valid) in [
+                (r#""a\nb \ud83d""#, true),
+                (r#"{"\u0064":"a\nb"}"#, true),
+                ("null", true),
+                (r#""\q""#, false),
+                (r#""\u12""#, false),
+                (r#"{"d":"\q"}"#, false),
+                ("[1", false),
+                ("01", false),
+                ("1.", false),
+                ("1e", false),
+                ("nul", false),
+            ] {
+                let line = format!(r#"{{"a":{number},"c":{rest}}}"#);
+                for paths in [&["a.b", "c.d"][..], &["a.b", "c", "c.d"], &["a.b"]] {
+                    let out = run(paths, &line);
+                    assert_eq!(out.is_some(), valid, "{paths:?} {line}");
+                    if rest.starts_with('{') && valid && paths.len() > 1 {
+                        assert_eq!(out.unwrap().pop().unwrap().unwrap(), r#""a\nb""#);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

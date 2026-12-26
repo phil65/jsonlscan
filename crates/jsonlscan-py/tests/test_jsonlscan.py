@@ -1,5 +1,6 @@
 import json
 import math
+import multiprocessing as mp
 import os
 import signal
 import sys
@@ -175,6 +176,19 @@ def test_is_in_needs_several_values() -> None:
         js.field("type").is_in("user")
 
 
+def test_predicates_and_expressions_have_no_truth_value() -> None:
+    a, b = js.field("a"), js.field("b")
+    for combine in (
+        lambda: a.eq(1) and b.eq(2),
+        lambda: a.eq(1) or b.eq(2),
+        lambda: not a.eq(1),
+    ):
+        with pytest.raises(TypeError, match=r"use &, \| and ~"):
+            combine()
+    with pytest.raises(TypeError, match="has no truth value"):
+        (a and b).eq(1)
+
+
 def test_raw_spec_dicts_work_too(sessions: Path) -> None:
     table = js.query(
         sessions,
@@ -326,3 +340,61 @@ def test_sigint_cancels_running_query(tmp_path: Path) -> None:
 
     assert sent
     assert time.monotonic() - sent[0] < 0.5
+
+
+def test_lone_surrogate_escapes(tmp_path: Path) -> None:
+    path = tmp_path / "surrogate.jsonl"
+    path.write_text('{"type":"user","text":"cut \\ud83d"}\n{"k\\ud83d":1,"type":"key"}\n')
+    t = js.field("text")
+    table = js.scan(path, {"type": "type", "text": t, "k": "k\ufffd"})
+    assert table.stats.invalid == 0
+    assert table.rows == [("user", "cut \ufffd", None), ("key", None, 1)]
+    assert len(js.scan(path, {"t": "type"}, where=t.exists())) == 1
+    assert len(js.scan(path, {"t": "type"}, where=t.is_type("string"))) == 1
+    assert len(js.scan(path, {"t": "type"}, where=t.starts_with("cut"))) == 1
+    assert js.aggregate(path, {"n": js.count("text")}).rows == [(1,)]
+
+
+def test_json_values_with_surrogates_overflow_and_deep_nesting(tmp_path: Path) -> None:
+    deep_128 = "[" * 128 + "]" * 128
+    deep_600 = "[" * 600 + "]" * 600
+    path = tmp_path / "values.jsonl"
+    path.write_text(
+        '{"m":{"content":"cut \\ud83d"}}\n'
+        '{"m":[1e400]}\n'
+        f'{{"m":{deep_128}}}\n'
+        f'{{"m":{deep_600}}}\n'
+        '{"m":[1]}\n'
+    )
+    rows = js.scan(path, {"m": "m"}).column("m")
+    assert rows[0] == {"content": "cut \ufffd"}
+    assert rows[1] == [math.inf]
+    cur = rows[2]
+    depth = 0
+    while isinstance(cur, list):
+        depth += 1
+        cur = cur[0] if cur else None
+    assert depth == 128
+    assert rows[3] is None
+    assert rows[4] == [1]
+
+
+def _fork_child_query(path: str) -> tuple[list[tuple[object, ...]], int, int]:
+    agg = js.aggregate(path, {"n": js.count("a")}, chunk_size=64).rows
+    scanned = len(js.scan(path, {"a": "a"}, chunk_size=64))
+    found = len(js.search(path, '"a":1', chunk_size=64).files)
+    return agg, scanned, found
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fork is Unix-only")
+def test_query_works_in_forked_child_after_parent_query(tmp_path: Path) -> None:
+    path = tmp_path / "r.jsonl"
+    path.write_text('{"a":1}\n' * 200)
+    # Warm rayon's global pool in the parent before forking.
+    assert js.aggregate(path, {"n": js.count("a")}, chunk_size=64).rows == [(200,)]
+    with mp.get_context("fork").Pool(1) as pool:
+        assert pool.apply_async(_fork_child_query, (str(path),)).get(timeout=5) == (
+            [(200,)],
+            200,
+            1,
+        )

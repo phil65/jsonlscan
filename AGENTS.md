@@ -67,8 +67,9 @@ cd crates/jsonlscan-node && bun install --frozen-lockfile && bun run build:debug
   `not`, from numbers, from expressions not read from the line, or from an `or` with a branch
   without one. One `memmem` pass per literal: Aho-Corasick measured 2x slower on JSON
   literals (they start with `"`).
-- **A line is valid only if all of it is valid JSON** (`extract` validates while it extracts;
-  `get_many` stopped after the last wanted field and accepted truncated lines).
+- **A line is valid only if all of it is valid JSON in UTF-8** (`extract` validates while it
+  extracts; `get_many` stopped after the last wanted field and accepted truncated lines). The
+  parser gets a `&str`: sonic-rs doesn't report invalid UTF-8 when it is driven by hand.
 - **Problems with files and lines are counted, not raised** (`Stats.invalid`, `Stats.errors`);
   only an invalid query or thread-pool failure is an error.
 - `mmap` stays opt-in (`Mmap::on()` is `unsafe`): a file truncated while mapped kills the

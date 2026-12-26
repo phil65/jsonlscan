@@ -342,6 +342,19 @@ def test_sigint_cancels_running_query(tmp_path: Path) -> None:
     assert time.monotonic() - sent[0] < 0.5
 
 
+def test_lines_that_are_not_utf_8_are_invalid(tmp_path: Path) -> None:
+    path = tmp_path / "bytes.jsonl"
+    lines = [b'{"x":"2026-\xf0"}', b'{"x":"M\xfcnchen"}', '{"x":"München"}'.encode()]
+    path.write_bytes(b"\n".join(lines))
+    x = js.field("x")
+    table = js.scan(path, {"x": "x", "day": x.slice(0, 10), "rest": x.slice(1, 10**9)})
+    assert table.rows == [("München", "München", "ünchen")]
+    assert table.stats.invalid == 2
+    groups = js.aggregate(path, {"all": js.distinct("x")}, group_by={"day": x.slice(0, 10)})
+    assert groups.rows == [("München", ["München"])]
+    assert len(js.scan(path, {"x": "x"}, where=x.ge("2026"))) == 1
+
+
 def test_lone_surrogate_escapes(tmp_path: Path) -> None:
     path = tmp_path / "surrogate.jsonl"
     path.write_text('{"type":"user","text":"cut \\ud83d"}\n{"k\\ud83d":1,"type":"key"}\n')

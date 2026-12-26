@@ -156,3 +156,18 @@ test("large integers are BigInts", async () => {
   }
   assert.deepEqual(find({ ...large, value: "18446744073709551616" }), ["18446744073709551616"]);
 });
+
+test("lines that aren't UTF-8 are invalid", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jsonlscan-bytes-"));
+  const file = path.join(dir, "v.jsonl");
+  const lines = ['{"x":"2026-\xf0"}\n', '{"x":"M\xfcnchen"}\n', '{"x":"M\xc3\xbcnchen"}\n'];
+  fs.writeFileSync(file, Buffer.from(lines.join(""), "latin1"));
+  const spec = {
+    group_by: { day: { kind: "slice", expr: "x", start: 0, end: 10 } },
+    aggregate: { all: { op: "distinct", expr: "x" } },
+  };
+  const table = await aggregate([file], spec);
+  assert.deepEqual(table.rows, [["München", ["München"]]]);
+  assert.equal(table.stats.invalid, 2);
+  assert.deepEqual((await scan([file], { select: { x: "x" } })).rows, [["München"]]);
+});

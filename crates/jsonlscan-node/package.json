@@ -1,6 +1,6 @@
 {
   "name": "@phil65/jsonlscan",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Parallel filter, projection and aggregation over JSON Lines files (Rust) for Node.js & Bun",
   "license": "MIT",
   "author": "Philipp Temminghoff",

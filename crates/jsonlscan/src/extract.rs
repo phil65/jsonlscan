@@ -8,7 +8,9 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::sync::LazyLock;
 
+use memchr::memmem::Finder;
 use serde::Deserialize as _;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use sonic_rs::{JsonType, JsonValueTrait, LazyValue};
@@ -160,8 +162,11 @@ impl PathTree {
         let line = simdutf8::basic::from_utf8(line).ok()?;
         // sonic-rs can't visit a number outside the float range (`1e400`, valid JSON). Looking
         // out for them costs a second pass over what is walked into, so only when it failed.
-        self.extract_str(line, false)
-            .or_else(|| self.extract_str(line, true))
+        let out = self
+            .extract_str(line, false)
+            .or_else(|| self.extract_str(line, true))?;
+        // sonic-rs's `skip_escaped_chars` advances 5 bytes on `\u` without checking hex digits.
+        valid_unicode_escapes(line.as_bytes()).then_some(out)
     }
 
     fn extract_str<'a>(
@@ -373,6 +378,30 @@ impl<'de: 'a, 'a> Visitor<'de> for NodeVisitor<'_, '_, 'a> {
     }
 }
 
+/// Check that every `\uXXXX` escape in a line sonic-rs already accepted has four ASCII hex digits.
+///
+/// Up to the first invalid `\u`, sonic-rs's string and escape state matches RFC 8259, so every
+/// `\` is inside a string and a `\u` with an odd number of preceding backslashes is a unicode
+/// escape whose next four bytes must be ASCII hex digits.
+fn valid_unicode_escapes(bytes: &[u8]) -> bool {
+    static FINDER: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\\u"));
+    for i in FINDER.find_iter(bytes) {
+        let mut backslashes = 1;
+        while i >= backslashes && bytes[i - backslashes] == b'\\' {
+            backslashes += 1;
+        }
+        if backslashes % 2 == 1 {
+            let Some(hex) = bytes.get(i + 2..i + 6) else {
+                return false;
+            };
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,5 +567,33 @@ mod tests {
             run(&["a", "a.b"], r#"{"a":{"b":1,"b":2}}"#),
             some(&[Some(r#"{"b":1,"b":2}"#), Some("2")])
         );
+    }
+
+    #[test]
+    fn invalid_unicode_escapes_in_ignored_or_raw_fields_are_rejected() {
+        for invalid in [
+            r#"{"a":1,"b":"\uZZZZ"}"#,
+            r#"{"a":1,"b":"\u12\""}"#,
+            r#"{"a":1,"b":"\u123""}"#,
+            r#"{"a":1,"b":"\u123"}"#,
+            r#"{"a":1,"b":"\\\uZZZZ"}"#,
+            r#"{"a":1,"b":"\u12\u3456"}"#,
+            r#"{"a":1,"b":{"k":"\uZZZZ"}}"#,
+            r#"{"a":1,"b":{"\uZZZZ":2}}"#,
+            r#"{"a":1,"b":["\uZZZZ"]}"#,
+            r#"{"a":{"x":"\uZZZZ"}}"#,
+            r#"{"a":1e400,"b":"\uZZZZ"}"#,
+        ] {
+            assert_eq!(run(&["a"], invalid), None, "{invalid}");
+        }
+        for valid in [
+            r#"{"a":1,"b":"\\uZZZZ"}"#,
+            r#"{"a":1,"b":"\\\\uZZZZ"}"#,
+            r#"{"a":1,"b":"\u005cuZZZZ"}"#,
+            r#"{"a":1,"b":"\u0041\u006f\u00AF"}"#,
+            r#"{"a":1e400,"b":"\\uZZZZ"}"#,
+        ] {
+            assert!(run(&["a"], valid).is_some(), "{valid}");
+        }
     }
 }

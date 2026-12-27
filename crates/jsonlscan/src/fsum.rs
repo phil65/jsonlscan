@@ -8,6 +8,12 @@
 const HUGE: f64 = 1.340_780_792_994_259_7e154; // 2^512
 /// 2^-512: exact for every input at least [`HUGE`] (the result stays at least 1).
 const SCALE: f64 = 7.458_340_731_200_207e-155;
+/// Smallest ulp of a [`HUGE`] input (2^460): partials in `small` below this cannot cancel
+/// `huge` below [`HUGE`], while partials at or above this scale cleanly by [`SCALE`].
+const HIGH: f64 = 2.977_131_414_714_806e138; // 2^460
+/// Smallest magnitude whose product with [`SCALE`] stays normal (`2^-1022`), so scaling by
+/// [`SCALE`] is exact.
+const LOW: f64 = 2.983_336_292_480_083e-154; // 2^-510
 
 /// An exact sum as non-overlapping partials, smallest first.
 #[derive(Debug, Clone, Default)]
@@ -38,6 +44,13 @@ impl Partials {
 
     /// The exact sum, rounded to the nearest f64 (ties to even), as CPython's `math.fsum`.
     fn value(&self) -> f64 {
+        self.value_with_tail(0.0)
+    }
+
+    /// Like [`Self::value`], with `tail_sign` giving the sign of any remaining exact sum strictly
+    /// smaller in magnitude than every non-zero partial in `self` (used only to break an exact
+    /// half-way tie).
+    fn value_with_tail(&self, tail_sign: f64) -> f64 {
         let partials = &self.0;
         let Some(mut n) = partials.len().checked_sub(1) else {
             return 0.0;
@@ -57,7 +70,8 @@ impl Partials {
             }
         }
         // Half-way case: round the way the remaining partials point.
-        if n > 0 && ((lo < 0.0 && partials[n - 1] < 0.0) || (lo > 0.0 && partials[n - 1] > 0.0)) {
+        let next = if n > 0 { partials[n - 1] } else { tail_sign };
+        if (lo < 0.0 && next < 0.0) || (lo > 0.0 && next > 0.0) {
             let y = lo * 2.0;
             let x = hi + y;
             let yr = x - hi;
@@ -114,15 +128,46 @@ impl ExactSum {
         if self.huge.0.iter().all(|p| *p == 0.0) {
             return self.small.value();
         }
-        // Both parts in the scaled domain, rounded once. A non-zero huge part is at least
-        // 2^460 (multiples of its inputs' ulp), so small values that underflow when scaled
-        // (below 2^-510) are far below its rounding. Unscaling by a power of two is exact, or
-        // overflows to infinity when the true sum is out of range.
-        let mut total = self.huge.clone();
-        for p in &self.small.0 {
-            total.add(p * SCALE);
+        // First cancel any high-magnitude partials in `small` (`|p| >= 2^460`) against `huge`
+        // in the scaled domain (exact, since `2^460 * 2^-512 = 2^-52`). If the combined high
+        // part drops below `2^512` (scaled `< 1.0`), move it back into the unscaled domain so
+        // tiny terms never underflow when scaled.
+        let mut high = self.huge.clone();
+        for &p in &self.small.0 {
+            if p.abs() >= HIGH {
+                high.add(p * SCALE);
+            }
         }
-        total.value() / SCALE
+        if high.0.iter().all(|p| p.abs() < 1.0) {
+            let mut total = Partials::default();
+            for &p in &self.small.0 {
+                if p.abs() < HIGH {
+                    total.add(p);
+                }
+            }
+            for &p in &high.0 {
+                if p != 0.0 {
+                    total.add(p / SCALE);
+                }
+            }
+            return total.value();
+        }
+        // The combined high part is at least ~2^512, so partials below `LOW` (`2^-510`) cannot
+        // affect the magnitude—only break an exact half-way tie. Everything in `[LOW, HIGH)`
+        // scales by `SCALE` without subnormal rounding, and `small` is ordered smallest-first so
+        // the last non-zero partial below `LOW` carries the exact sign of the tiny tail.
+        let mut tail_sign = 0.0;
+        for &p in &self.small.0 {
+            let mag = p.abs();
+            if mag < LOW {
+                if p != 0.0 {
+                    tail_sign = p;
+                }
+            } else if mag < HIGH {
+                high.add(p * SCALE);
+            }
+        }
+        high.value_with_tail(tail_sign) / SCALE
     }
 }
 
@@ -209,11 +254,58 @@ mod tests {
         );
         assert_eq!(fsum(&[1e300, -1e300, 1e-300]), 1e-300);
         assert_eq!(fsum(&[1e200, 3.0, -1e200]), 3.0);
+
+        // Two inputs below HUGE (`2^512`) sum to `-2^512` and cancel `+2^512` in `huge`.
+        let p512 = 2.0_f64.powi(512);
+        let p511 = 2.0_f64.powi(511);
+        let values = [p512, -p511, -p511, 1e-200];
+        assert_eq!(fsum(&values), 1e-200);
+        for cut in 0..=values.len() {
+            let mut left = ExactSum::default();
+            values[..cut].iter().for_each(|v| left.add(*v));
+            let mut right = ExactSum::default();
+            values[cut..].iter().rev().for_each(|v| right.add(*v));
+            left.merge(right);
+            assert_eq!(left.value(), 1e-200, "split at {cut}");
+        }
+
+        // Exact rounding near `2^-510` after cancellation across the `HUGE` boundary.
+        let p_m510 = 2.0_f64.powi(-510);
+        let p_m562 = 2.0_f64.powi(-562);
+        let p_m563 = 2.0_f64.powi(-563);
+        let p_m600 = 2.0_f64.powi(-600);
+        assert_eq!(
+            fsum(&[p512, -p511, -p511, p_m510, p_m563, p_m600]),
+            p_m510 + p_m562
+        );
+
+        // Partial cancellation below `2^512` still rounds with tiny terms intact.
+        let p460 = 2.0_f64.powi(460);
+        let p408 = 2.0_f64.powi(408);
+        let p407 = 2.0_f64.powi(407);
+        assert_eq!(
+            fsum(&[p512 + p460, -p511, -p511, p407, 1e-200]),
+            p460 + p408
+        );
+
+        // Without cancellation, a tiny tail below `2^-510` still breaks an exact half-way tie.
+        let p459 = 2.0_f64.powi(459);
+        let tiny = 2.0_f64.powi(-1000);
+        assert_eq!(fsum(&[p512, p459]), p512);
+        assert_eq!(fsum(&[p512, p459, tiny]), p512 + p460);
+        assert_eq!(fsum(&[p512, p459, -tiny]), p512);
+        assert_eq!(fsum(&[p512 + p460, p459, -tiny]), p512 + p460);
+        assert_eq!(
+            fsum(&[p512, p459, 2.0_f64.powi(-600), -2.0_f64.powi(-550)]),
+            p512
+        );
     }
 
     #[test]
     fn scale_constants_are_powers_of_two() {
         assert_eq!(HUGE, 2.0_f64.powi(512));
         assert_eq!(SCALE, 2.0_f64.powi(-512));
+        assert_eq!(HIGH, 2.0_f64.powi(460));
+        assert_eq!(LOW, 2.0_f64.powi(-510));
     }
 }

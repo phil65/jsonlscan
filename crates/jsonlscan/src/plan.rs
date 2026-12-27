@@ -424,10 +424,13 @@ fn requirements(pred: &Predicate) -> Vec<Group> {
         Predicate::Contains { expr, value }
         | Predicate::StartsWith { expr, value }
         | Predicate::EndsWith { expr, value } => {
-            // The raw line contains the text as is; a field's string contains it unescaped,
+            // The raw line contains the text as is (except U+FFFD, which `from_utf8_lossy`
+            // also produces from invalid UTF-8 bytes); a field's string contains it unescaped,
             // which is the same bytes when the text is literal-safe.
             let literal = match (expr, pred) {
-                (Expr::Raw, _) if !value.is_empty() => Some(value.as_bytes().to_vec()),
+                (Expr::Raw, _) if !value.is_empty() && !value.contains('\u{FFFD}') => {
+                    Some(value.as_bytes().to_vec())
+                }
                 (Expr::Field(_), Predicate::StartsWith { .. }) if literal_safe(value) => {
                     Some(format!("\"{value}").into_bytes())
                 }
@@ -506,6 +509,15 @@ mod tests {
         // Numbers can be written in several ways.
         let p = Expr::field("n").eq(3_i64);
         assert_eq!(lits(&p), [vec!["\"n\""]]);
+        // Raw predicates with U+FFFD can match invalid UTF-8 bytes via from_utf8_lossy.
+        for pred in [
+            Expr::Raw.contains("\u{FFFD}"),
+            Expr::Raw.starts_with("\u{FFFD}"),
+            Expr::Raw.ends_with("x\u{FFFD}"),
+        ] {
+            assert!(lits(&pred).is_empty());
+        }
+        assert_eq!(lits(&Expr::Raw.contains("hello")), [vec!["hello"]]);
     }
 
     #[test]

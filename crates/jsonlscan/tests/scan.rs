@@ -859,3 +859,68 @@ fn raw_invalid_utf8_lines_are_counted_as_invalid() {
     assert_eq!(table.stats.invalid, 2);
     assert_eq!(table.rows, [vec!["ok".into()]]);
 }
+
+#[test]
+fn raw_prefilter_matches_replacement_char_on_non_utf8_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("raw_non_utf8.jsonl");
+    std::fs::write(&file, b"hello \xff\n\xff world\n").unwrap();
+    for (pred, expected_rows) in [
+        (Expr::Raw.contains("\u{FFFD}"), 2),
+        (Expr::Raw.starts_with("\u{FFFD}"), 1),
+        (Expr::Raw.ends_with("\u{FFFD}"), 1),
+    ] {
+        let query = select(Some(pred), &[("r", Expr::Raw)]);
+        let on = jsonlscan::scan(std::slice::from_ref(&file), &query, &Options::default()).unwrap();
+        let off = jsonlscan::scan(
+            std::slice::from_ref(&file),
+            &query,
+            &Options {
+                prefilter: false,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(on.rows, off.rows);
+        assert_eq!(on.rows.len(), expected_rows);
+    }
+}
+
+#[test]
+fn invalid_unicode_escapes_in_ignored_fields_are_counted_as_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write(
+        dir.path(),
+        "bad_u.jsonl",
+        "{\"a\":1,\"b\":\"\\uZZZZ\"}\n{\"a\":1,\"b\":\"\\u12\\\"\"}\n{\"a\":2,\"b\":\"\\\\uZZZZ\"}\n",
+    );
+    let table = jsonlscan::scan(
+        &[file],
+        &select(None, &[("a", Expr::field("a"))]),
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(table.stats.invalid, 2);
+    assert_eq!(table.rows, [vec![Value::Int(2)]]);
+}
+
+#[test]
+fn exact_sum_keeps_small_terms_when_huge_and_small_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let p512 = 2.0_f64.powi(512);
+    let p511 = 2.0_f64.powi(511);
+    let file = write(
+        dir.path(),
+        "fsum.jsonl",
+        &format!(
+            "{{\"x\":{p512:?}}}\n{{\"x\":{neg:?}}}\n{{\"x\":{neg:?}}}\n{{\"x\":1e-200}}\n",
+            neg = -p511
+        ),
+    );
+    let mut query = AggregateQuery::default();
+    query
+        .aggregate
+        .insert("s".into(), Aggregate::of(AggOp::Sum, Expr::field("x")));
+    let table = jsonlscan::aggregate(&[file], &query, &Options::default()).unwrap();
+    assert_eq!(table.rows, [vec![Value::Float(1e-200)]]);
+}
